@@ -70,6 +70,48 @@ Download the latest portable archive from [Releases] (https://github.com/HoldMyA
 
 ---
 
+## Recommended Settings by Comic Type
+
+Use the presets below to get the best balance of OCR accuracy, clean inpainting, and natural localization across Japanese, Korean, and Chinese comics.
+
+### 1. Pipeline & Execution (`Top Bar` & `Settings → Pipeline`)
+
+| Setting | Manga JP (B&W / Tankobon) | Manga KR (Print B&W) | Manga CN (B&W Vertical / TW–HK) | Manhwa (Full-Color Webtoon) | Manhua (Full-Color Horizontal) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Source Language** *(Top Bar)* | **`JA · Manga`** | **`KO · Manhwa`** | **`ZH · Manhua`** | **`KO · Manhwa`** | **`ZH · Manhua`** |
+| **Reading Order** | **`RTL`** *(Auto)* | **`LTR`** *(or `RTL` for classic print)* | **`RTL`** *(if panels follow JP layout)* | **`LTR`** *(Auto)* | **`LTR`** *(Auto)* |
+| **Detector & Preset** | **`YOLO11m-Seg FP16`** · `Balanced` *(`High Precision` for spreads)* | **`YOLO11m-Seg FP16`** · `Balanced` | **`YOLO11m-Seg FP16`** · `Balanced` *(`High Precision` for dense scans)* | **`YOLO11m-Seg FP16`** · `Balanced` *(auto SAHI + Seam DP)* | **`YOLO11m-Seg FP16`** · `Balanced` |
+| **Primary OCR Engine** | **`Auto`** (`Manga OCR`) | **`Auto`** (`RapidOCR PP-OCRv4`) | **`Auto`** (`RapidOCR PP-OCRv4` vertical) or **`Baberu OCR`** | **`Auto`** (`RapidOCR PP-OCRv4`) | **`Auto`** (`RapidOCR PP-OCRv4`) |
+| **Fallback OCR** *(Stylized fonts)* | `Baberu OCR` / `Hayai OCR` | `Hayai OCR` *(avoid `Manga OCR`/`Baberu`)* | `Hayai OCR` / `PaddleOCR-VL 1.6` | `Hayai OCR` / `PaddleOCR-VL 1.6` | `Hayai OCR` / `PaddleOCR-VL 1.6` |
+| **Inpainting Engine** | **`LaMa Manga (Screentone)`** | **`LaMa Manga (Screentone)`** | **`LaMa Manga (Screentone)`** | **`AOT Inpainting`** or **`LaMa Standard (FP32)`** | **`AOT Inpainting`** or **`LaMa Standard (FP32)`** |
+| **3-Tier CPU + Tone Match** | **ON** *(Tier 2.5 FFT preserves screentones)* | **ON** | **ON** | **ON** *(smooth color/gradient blends)* | **ON** |
+| **Auto-Mask Furigana (OCR)** | **ON** *(for furigana manga)* | **OFF** | **OFF** | **OFF** | **OFF** |
+| **Auto-Deskew Physical Scans** | **OFF** *(**ON** for tilted book scans only)* | **OFF** *(**ON** for tilted scans)* | **OFF** *(**ON** for tilted scans)* | **OFF** | **OFF** |
+| **Skip Blank & Duplicate (pHash)** | **ON** | **ON** | **ON** | **ON** *(skips spacers & credit pages)* | **ON** *(skips repeated credit pages)* |
+| **Smart Grayscale & SSIM Export** | **ON** *(compact 8-bit grayscale)* | **ON** | **ON** | **ON** *(keeps full color)* | **ON** *(keeps full color)* |
+| **Batch Schedule** | **`Auto`** *(Pipelined / Stage-First)* | **`Auto`** | **`Auto`** | **`Auto`** | **`Auto`** |
+
+### 2. Translation & Typesetting (`Settings → Translation` & `Typesetting`)
+
+| Setting | Manga JP | Manga KR | Manga CN | Manhwa (Webtoon) | Manhua (Full-Color) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Honorifics Policy** | **`Keep`** *(-san, -kun, -senpai)* or `Localize` | **`Keep`** *(Hyung, Oppa, Sunbae)* or `Localize` | **`Localize`** *(modern)* / **`Keep`** *(Wuxia)* | **`Keep`** or **`Localize`** | **`Keep`** + Glossary *(cultivation)* / **`Localize`** *(modern)* |
+| **Translation Tone** | Genre-matched (`Standard` / `Shonen` / `Romcom` / `Adult`) | `Standard` / `Casual` / `Shonen` | `Formal / Historical` *(Wuxia)* or `Standard` | **`Casual`** *(slice/romcom)* or **`Action / Shonen`** | **`Formal / Historical`** *(cultivation)* or **`Casual`** |
+| **Series Profile & Glossary** | Recommended *(character names & terms)* | **Recommended** *(locks Korean romanization)* | **Recommended** *(locks names & titles)* | **Recommended** *(locks names & skills)* | **Recommended** *(locks sects, ranks & terms)* |
+| **Use Vision (LLM)** | **OFF** for batches *(**ON** manually if needed)* | **OFF** for batches | **OFF** for batches | **OFF** for batches | **OFF** for batches |
+| **Font Fallback Chain** | `CC Wild Words` → `Segoe UI Symbol` → `sans-serif` | `CC Wild Words` → `Segoe UI Symbol` → `sans-serif` | `CC Wild Words` → `Segoe UI Symbol` → `sans-serif` | `CC Wild Words` → `Segoe UI Symbol` → `sans-serif` | `CC Wild Words` → `Segoe UI Symbol` → `sans-serif` |
+| **Auto-Fit & Hyphenation** | **ON** *(essential for narrow vertical bubbles)* | **ON** | **ON** *(essential for narrow vertical bubbles)* | **ON** *(Hyphenation optional for wide bubbles)* | **ON** *(Hyphenation optional for wide bubbles)* |
+| **Auto-Tilt Text Boxes** | **OFF** *(upright `0°`, tilt SFX manually)* | **OFF** | **OFF** | **OFF** | **OFF** |
+
+### 3. Hardware & Execution Mode Guide (All Languages)
+
+| PC Setup / Active LLM | Backend (`Settings → Pipeline`) | Execution Mode |
+| :--- | :--- | :--- |
+| **NVIDIA RTX + Cloud API or light local LLM (≤ 4B)** | **`NVIDIA CUDA`** | **`Full GPU`** |
+| **NVIDIA RTX 8 GB + heavy local LLM (≥ 7B)** | **`NVIDIA CUDA`** | **`Smart Hybrid`** *(reserves VRAM for LLM)* |
+| **AMD / Intel / older NVIDIA GTX GPU** | **`Universal GPU`** *(DirectML)* | **`Smart Hybrid`** |
+| **No dedicated GPU / tight RAM** | **`CPU`** *(with `YOLO11m-Seg INT8`)* | **`CPU Only`** |
+
 ## Building from Source
 
 ### Prerequisites
