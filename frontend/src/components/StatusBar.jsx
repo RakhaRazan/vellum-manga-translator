@@ -105,6 +105,7 @@ export default function StatusBar({
   );
 
   const [telemetryOpen, setTelemetryOpen] = useState(false);
+  const [liveTelemetry, setLiveTelemetry] = useState(null);
 
   useEffect(() => {
     if (!telemetryOpen) return undefined;
@@ -172,6 +173,43 @@ export default function StatusBar({
     : isLlmConnected
     ? `LLM Provider: ${providerDisplayName}\nEndpoint: ${llmEndpoint}\nActive Model: ${fullModelName || 'Default'}\nClick to refresh status`
     : `LLM Provider: ${providerDisplayName} (Offline)\nEndpoint: ${llmEndpoint}\n${lmStudio?.error || 'Click to retry connection'}`;
+
+  const activePageStatus = activePage?.status;
+  useEffect(() => {
+    if (!apiBaseUrl) return undefined;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const resp = await fetch(`${apiBaseUrl}/api/telemetry/llm`);
+        if (!resp.ok || cancelled) return;
+        const json = await resp.json();
+        if (!cancelled) setLiveTelemetry(json);
+      } catch {
+        // ignore transient errors
+      }
+    };
+    if (activePageStatus === 'processing' || activePageStatus === 'done' || telemetryOpen) {
+      poll();
+    }
+    if (activePageStatus !== 'processing') return undefined;
+    const id = window.setInterval(poll, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [apiBaseUrl, activePageStatus, telemetryOpen]);
+
+  const liveTotalTokens = Number(
+    liveTelemetry?.total_tokens ??
+      (Number(liveTelemetry?.prompt_tokens || 0) + Number(liveTelemetry?.completion_tokens || 0))
+  );
+  const liveCachePct = Number(
+    liveTelemetry?.kv_cache_hit_pct ?? liveTelemetry?.cache_hit_pct ?? 0
+  );
+  const telemetryPillLabel =
+    liveTotalTokens > 0
+      ? `${liveTotalTokens >= 1000 ? `${(liveTotalTokens / 1000).toFixed(1)}k` : liveTotalTokens} tok · ${liveCachePct.toFixed(0)}%`
+      : 'Tokens · Cache%';
 
   return (
     <footer
@@ -368,7 +406,7 @@ export default function StatusBar({
           }`}
         >
           <Activity className="h-3 w-3" />
-          <span className="hidden sm:inline">Tokens · Cache%</span>
+          <span className="hidden sm:inline">{telemetryPillLabel}</span>
         </button>
       </div>
 

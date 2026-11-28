@@ -2143,10 +2143,13 @@ json TranslatedDialogueItem::to_json() const {
 struct SessionLlmTelemetry {
     std::mutex mutex;
     int64_t requests = 0;
+    int64_t pages_translated = 0;
     int64_t prompt_tokens = 0;
     int64_t completion_tokens = 0;
     int64_t cached_tokens = 0;
     int64_t total_ms = 0;
+    std::chrono::steady_clock::time_point first_request_at{};
+    bool has_first_request = false;
     std::string provider;
     std::string model;
 };
@@ -2157,7 +2160,9 @@ LlmUsage parse_and_record_llm_usage(
     const json& payload,
     const std::string& provider,
     const std::string& model,
-    int64_t elapsed_ms) {
+    int64_t elapsed_ms,
+    size_t fallback_prompt_chars = 0,
+    size_t fallback_completion_chars = 0) {
     LlmUsage u;
     u.elapsed_ms = std::max<int64_t>(0, elapsed_ms);
     if (payload.is_object()) {
@@ -2183,13 +2188,32 @@ LlmUsage parse_and_record_llm_usage(
                 u.cached_tokens = usg["cache_read_input_tokens"].get<int64_t>();
             }
         }
-        if (u.cached_tokens == 0 && payload.contains("timings") && payload["timings"].is_object() &&
-            payload["timings"].contains("cache_n") && payload["timings"]["cache_n"].is_number()) {
-            u.cached_tokens = payload["timings"]["cache_n"].get<int64_t>();
+        if (payload.contains("timings") && payload["timings"].is_object()) {
+            const auto& tim = payload["timings"];
+            if (u.prompt_tokens == 0 && tim.contains("prompt_n") && tim["prompt_n"].is_number()) {
+                u.prompt_tokens = tim["prompt_n"].get<int64_t>();
+            }
+            if (u.completion_tokens == 0 && tim.contains("predicted_n") && tim["predicted_n"].is_number()) {
+                u.completion_tokens = tim["predicted_n"].get<int64_t>();
+            }
+            if (u.cached_tokens == 0 && tim.contains("cache_n") && tim["cache_n"].is_number()) {
+                u.cached_tokens = tim["cache_n"].get<int64_t>();
+            }
         }
+    }
+    // Lightweight fallback estimate when a local server omits both `usage` and `timings`
+    if (u.prompt_tokens == 0 && fallback_prompt_chars > 0) {
+        u.prompt_tokens = std::max<int64_t>(1, static_cast<int64_t>(std::llround(static_cast<double>(fallback_prompt_chars) / 3.5)));
+    }
+    if (u.completion_tokens == 0 && fallback_completion_chars > 0) {
+        u.completion_tokens = std::max<int64_t>(1, static_cast<int64_t>(std::llround(static_cast<double>(fallback_completion_chars) / 3.5)));
     }
     {
         std::lock_guard<std::mutex> lock(g_llm_telemetry.mutex);
+        if (!g_llm_telemetry.has_first_request) {
+            g_llm_telemetry.first_request_at = std::chrono::steady_clock::now();
+            g_llm_telemetry.has_first_request = true;
+        }
         g_llm_telemetry.requests += 1;
         g_llm_telemetry.prompt_tokens += std::max<int64_t>(0, u.prompt_tokens);
         g_llm_telemetry.completion_tokens += std::max<int64_t>(0, u.completion_tokens);
@@ -2212,16 +2236,34 @@ json LlmUsage::to_json() const {
 
 json ComicTranslator::get_session_telemetry() {
     std::lock_guard<std::mutex> lock(g_llm_telemetry.mutex);
+    const int64_t total_tokens = g_llm_telemetry.prompt_tokens + g_llm_telemetry.completion_tokens;
     const double cache_hit_pct = (g_llm_telemetry.prompt_tokens > 0)
         ? std::round((static_cast<double>(g_llm_telemetry.cached_tokens) /
                       static_cast<double>(g_llm_telemetry.prompt_tokens)) * 1000.0) / 10.0
         : 0.0;
+    const int64_t pages_count = std::max(g_llm_telemetry.pages_translated, g_llm_telemetry.requests);
+    double pages_per_min = 0.0;
+    if (pages_count > 0) {
+        double elapsed_sec = static_cast<double>(g_llm_telemetry.total_ms) / 1000.0;
+        if (elapsed_sec < 0.05 && g_llm_telemetry.has_first_request) {
+            const double wall_sec = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - g_llm_telemetry.first_request_at).count();
+            elapsed_sec = std::max(elapsed_sec, wall_sec);
+        }
+        elapsed_sec = std::max(elapsed_sec, 0.001);
+        pages_per_min = std::round((static_cast<double>(pages_count) / (elapsed_sec / 60.0)) * 100.0) / 100.0;
+    }
     return {
         {"requests", g_llm_telemetry.requests},
+        {"pages_translated", g_llm_telemetry.pages_translated},
         {"prompt_tokens", g_llm_telemetry.prompt_tokens},
         {"completion_tokens", g_llm_telemetry.completion_tokens},
+        {"total_tokens", total_tokens},
         {"cached_tokens", g_llm_telemetry.cached_tokens},
         {"cache_hit_pct", cache_hit_pct},
+        {"kv_cache_hit_pct", cache_hit_pct},
+        {"pages_per_min", pages_per_min},
+        {"throughput_pages_per_min", pages_per_min},
         {"total_ms", g_llm_telemetry.total_ms},
         {"provider", g_llm_telemetry.provider},
         {"model", g_llm_telemetry.model},
@@ -2231,10 +2273,12 @@ json ComicTranslator::get_session_telemetry() {
 void ComicTranslator::reset_session_telemetry() {
     std::lock_guard<std::mutex> lock(g_llm_telemetry.mutex);
     g_llm_telemetry.requests = 0;
+    g_llm_telemetry.pages_translated = 0;
     g_llm_telemetry.prompt_tokens = 0;
     g_llm_telemetry.completion_tokens = 0;
     g_llm_telemetry.cached_tokens = 0;
     g_llm_telemetry.total_ms = 0;
+    g_llm_telemetry.has_first_request = false;
     g_llm_telemetry.provider.clear();
     g_llm_telemetry.model.clear();
 }
@@ -4845,7 +4889,25 @@ PageTranslationResult ComicTranslator::translate_blocks(
     result.usage = last_call_usage_;
     result.usage.elapsed_ms = llm_ms;
     {
+        int64_t extra_prompt = 0;
+        int64_t extra_comp = 0;
+        if (result.usage.prompt_tokens <= 0) {
+            const size_t pchars = base_system_prompt.size() + user_payload_with_ctx.size();
+            extra_prompt = std::max<int64_t>(1, static_cast<int64_t>(std::llround(static_cast<double>(pchars) / 3.5)));
+            result.usage.prompt_tokens = extra_prompt;
+        }
+        if (result.usage.completion_tokens <= 0 && !raw_output.empty()) {
+            extra_comp = std::max<int64_t>(1, static_cast<int64_t>(std::llround(static_cast<double>(raw_output.size()) / 3.5)));
+            result.usage.completion_tokens = extra_comp;
+        }
         std::lock_guard<std::mutex> lock(g_llm_telemetry.mutex);
+        if (!g_llm_telemetry.has_first_request) {
+            g_llm_telemetry.first_request_at = std::chrono::steady_clock::now();
+            g_llm_telemetry.has_first_request = true;
+        }
+        g_llm_telemetry.pages_translated += 1;
+        g_llm_telemetry.prompt_tokens += extra_prompt;
+        g_llm_telemetry.completion_tokens += extra_comp;
         g_llm_telemetry.total_ms += llm_ms;
     }
     auto translation_map = decode_compact_map(raw_output);

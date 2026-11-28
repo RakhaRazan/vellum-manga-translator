@@ -38,15 +38,19 @@ export default function StorageAboutTab({ ctx }) {
     loadStats();
   }, [loadStats]);
 
-  const handleCleanup = async () => {
-    if (!window.confirm('Delete cached images and project files older than 7 days?')) return;
+  const handleCleanup = async (maxAgeDays = 7) => {
+    const confirmMsg =
+      maxAgeDays === 0
+        ? 'Delete ALL temporary files in cache/images, cache/thumbs, and cache/exports? (Models, fonts, settings, and pinned projects stay untouched.)'
+        : 'Delete temporary cache files older than 7 days?';
+    if (!window.confirm(confirmMsg)) return;
     setCleaning(true);
     setFeedback(null);
     try {
       const resp = await fetch(`${apiBaseUrl}/api/storage/cleanup`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ max_age_days: 7 }),
+        body: JSON.stringify({ max_age_days: maxAgeDays, targets: ['cache'] }),
       });
       if (!resp.ok) throw new Error(`Cleanup HTTP ${resp.status}`);
       const json = await resp.json();
@@ -109,15 +113,14 @@ export default function StorageAboutTab({ ctx }) {
   };
 
   const buckets = [
-    ['Cache', stats?.cache_bytes ?? 0],
-    ['Projects Cache', stats?.projects_cache_bytes ?? 0],
-    ['Models', stats?.models_bytes ?? 0],
-    ['Release', stats?.release_bytes ?? 0],
+    ['Cache', stats?.cache_bytes ?? stats?.cache?.bytes ?? 0],
+    ['Projects Cache', stats?.projects_cache_bytes ?? stats?.projects_cache?.bytes ?? 0],
+    ['Models', stats?.models_bytes ?? stats?.models?.bytes ?? 0],
+    ['Release', stats?.release_bytes ?? stats?.release?.bytes ?? 0],
   ];
-  const totalBytes = Math.max(
-    1,
-    stats?.total_bytes ?? buckets.reduce((acc, [, v]) => acc + Number(v || 0), 0)
-  );
+  const rawTotalBytes =
+    stats?.total_bytes ?? buckets.reduce((acc, [, v]) => acc + Number(v || 0), 0);
+  const totalBytesForPct = Math.max(1, rawTotalBytes);
 
   return (
     <div className="space-y-4" data-testid="settings-panel-storage">
@@ -145,7 +148,7 @@ export default function StorageAboutTab({ ctx }) {
         ) : (
           <div className="space-y-3">
             {buckets.map(([label, val]) => {
-              const pct = Math.min(100, Math.round(((Number(val) || 0) / totalBytes) * 100));
+              const pct = Math.min(100, Math.round(((Number(val) || 0) / totalBytesForPct) * 100));
               return (
                 <div key={label} className="space-y-1 text-xs">
                   <div className="flex items-center justify-between font-mono text-[11px]">
@@ -165,19 +168,30 @@ export default function StorageAboutTab({ ctx }) {
               );
             })}
 
-            <div className="pt-2 flex items-center justify-between gap-2 border-t border-studio-border">
+            <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-studio-border">
               <span className="text-[11px] font-mono text-studio-text-muted">
-                Total: {formatBytes(stats?.total_bytes ?? totalBytes)}
+                Total: {formatBytes(rawTotalBytes)}
               </span>
-              <button
-                type="button"
-                disabled={cleaning}
-                onClick={handleCleanup}
-                className="studio-btn h-7 px-2.5 text-xs gap-1.5 text-amber-300"
-              >
-                {cleaning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-                <span>Clean Cache &gt; 7 Days</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={cleaning}
+                  onClick={() => handleCleanup(7)}
+                  className="studio-btn h-7 px-2.5 text-xs gap-1.5 text-amber-300"
+                >
+                  {cleaning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                  <span>Clean Cache &gt; 7 Days</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={cleaning}
+                  onClick={() => handleCleanup(0)}
+                  className="studio-btn h-7 px-2.5 text-xs gap-1.5 text-rose-300"
+                >
+                  {cleaning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                  <span>Clear All Temp Cache</span>
+                </button>
+              </div>
             </div>
           </div>
         )}

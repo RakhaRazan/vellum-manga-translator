@@ -1,4 +1,5 @@
 #include "routes_system.hpp"
+#include "../exporter.hpp"
 #include "../utils.hpp"
 #include "../pipeline/ort_provider.hpp"
 
@@ -1004,13 +1005,34 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
     });
 
     // #15: On-Demand Disk Space Meter & Safe Cache Cleanup
+    // Prune stale export staging files (> 2h) on startup to prevent silent multi-GB bloat.
+    prune_stale_exports_dir(get_export_sessions_dir(), 2);
+
     auto resolve_storage_dir = [&ctx](const std::string& name) -> fs::path {
-        const fs::path cwd_dir = fs::current_path() / util::utf8_to_wide(name);
+        fs::path app_root = ctx.settings_manager.path().parent_path();
+        if (app_root.empty()) {
+            app_root = util::get_comic_translator_app_dir();
+        }
         std::error_code ec;
-        if (fs::exists(cwd_dir, ec)) return cwd_dir;
-        const fs::path exe_rel = ctx.exe_dir / util::utf8_to_wide(name);
-        if (fs::exists(exe_rel, ec)) return exe_rel;
-        return cwd_dir;
+        if (name == "cache") {
+            return get_image_cache_dir().parent_path();
+        }
+        if (name == "projects_cache") {
+            return get_projects_cache_dir();
+        }
+        if (name == "models") {
+            if (ctx.model_manager) {
+                return ctx.model_manager->models_dir();
+            }
+            return app_root / L"models";
+        }
+        if (name == "release") {
+            const fs::path rel_dir = app_root / L"release";
+            if (fs::is_directory(rel_dir, ec) && !ec) return rel_dir;
+            if (!ctx.exe_dir.empty() && fs::is_directory(ctx.exe_dir, ec) && !ec) return ctx.exe_dir;
+            return rel_dir;
+        }
+        return app_root / util::utf8_to_wide(name);
     };
 
     server.Get("/api/storage/stats", [resolve_storage_dir](const httplib::Request&, httplib::Response& res) {
@@ -1018,12 +1040,17 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
             uint64_t total_bytes = 0;
             uint64_t file_count = 0;
             std::error_code ec;
-            if (fs::is_directory(dir, ec)) {
+            if (fs::is_directory(dir, ec) && !ec) {
                 for (const auto& entry : fs::recursive_directory_iterator(
                          dir, fs::directory_options::skip_permission_denied, ec)) {
-                    if (entry.is_regular_file(ec)) {
-                        total_bytes += static_cast<uint64_t>(entry.file_size(ec));
-                        ++file_count;
+                    if (ec) break;
+                    std::error_code entry_ec;
+                    if (entry.is_regular_file(entry_ec) && !entry_ec) {
+                        const uint64_t sz = static_cast<uint64_t>(entry.file_size(entry_ec));
+                        if (!entry_ec) {
+                            total_bytes += sz;
+                            ++file_count;
+                        }
                     }
                 }
             }
@@ -1038,15 +1065,21 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
         const json proj_s = scan_dir(resolve_storage_dir("projects_cache"));
         const json models_s = scan_dir(resolve_storage_dir("models"));
         const json release_s = scan_dir(resolve_storage_dir("release"));
-        const uint64_t total_bytes =
-            cache_s["bytes"].get<uint64_t>() + proj_s["bytes"].get<uint64_t>() +
-            models_s["bytes"].get<uint64_t>() + release_s["bytes"].get<uint64_t>();
+        const uint64_t cache_bytes = cache_s["bytes"].get<uint64_t>();
+        const uint64_t projects_cache_bytes = proj_s["bytes"].get<uint64_t>();
+        const uint64_t models_bytes = models_s["bytes"].get<uint64_t>();
+        const uint64_t release_bytes = release_s["bytes"].get<uint64_t>();
+        const uint64_t total_bytes = cache_bytes + projects_cache_bytes + models_bytes + release_bytes;
         send_json(res, {
             {"ok", true},
             {"cache", cache_s},
             {"projects_cache", proj_s},
             {"models", models_s},
             {"release", release_s},
+            {"cache_bytes", cache_bytes},
+            {"projects_cache_bytes", projects_cache_bytes},
+            {"models_bytes", models_bytes},
+            {"release_bytes", release_bytes},
             {"total_bytes", total_bytes},
             {"total_mb", std::round((static_cast<double>(total_bytes) / (1024.0 * 1024.0)) * 100.0) / 100.0},
         });
@@ -1054,7 +1087,7 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
 
     server.Post("/api/storage/cleanup", [resolve_storage_dir](const httplib::Request& req, httplib::Response& res) {
         int max_age_days = 7;
-        std::vector<std::string> targets = {"cache", "projects_cache"};
+        std::vector<std::string> targets = {"cache"};
         const json body = json::parse(req.body, nullptr, false);
         if (!body.is_discarded() && body.is_object()) {
             if (body.contains("max_age_days") && body["max_age_days"].is_number()) {
@@ -1078,27 +1111,61 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
         const auto cutoff = now_ft - std::chrono::hours(24LL * static_cast<int64_t>(max_age_days));
         uint64_t freed_bytes = 0;
         uint64_t deleted_files = 0;
-        std::error_code ec;
 
         for (const auto& tname : targets) {
             const fs::path dir = resolve_storage_dir(tname);
-            if (!fs::is_directory(dir, ec)) continue;
-            std::vector<fs::path> to_delete;
-            for (const auto& entry : fs::recursive_directory_iterator(
-                     dir, fs::directory_options::skip_permission_denied, ec)) {
-                if (!entry.is_regular_file(ec)) continue;
-                const std::string fname = util::path_to_utf8(entry.path().filename());
-                if (fname == ".gitkeep") continue;
-                const auto mtime = entry.last_write_time(ec);
-                if (!ec && (max_age_days == 0 || mtime <= cutoff)) {
-                    to_delete.push_back(entry.path());
-                }
+            std::error_code dir_ec;
+            if (!fs::is_directory(dir, dir_ec) || dir_ec) continue;
+
+            std::vector<fs::path> scan_roots;
+            if (tname == "cache") {
+                scan_roots = {dir / L"images", dir / L"thumbs", dir / L"exports"};
+            } else {
+                scan_roots = {dir};
             }
-            for (const auto& p : to_delete) {
-                const uint64_t sz = static_cast<uint64_t>(fs::file_size(p, ec));
-                if (fs::remove(p, ec) && !ec) {
-                    freed_bytes += sz;
-                    ++deleted_files;
+
+            for (const auto& root : scan_roots) {
+                std::error_code root_ec;
+                if (!fs::is_directory(root, root_ec) || root_ec) continue;
+                std::vector<fs::path> to_delete;
+                std::vector<fs::path> subdirs;
+                for (const auto& entry : fs::recursive_directory_iterator(
+                         root, fs::directory_options::skip_permission_denied, root_ec)) {
+                    if (root_ec) break;
+                    std::error_code f_ec;
+                    if (entry.is_directory(f_ec) && !f_ec) {
+                        subdirs.push_back(entry.path());
+                        continue;
+                    }
+                    if (!entry.is_regular_file(f_ec) || f_ec) continue;
+                    const std::string fname = util::path_to_utf8(entry.path().filename());
+                    if (fname == ".gitkeep") continue;
+                    if (max_age_days == 0) {
+                        to_delete.push_back(entry.path());
+                    } else {
+                        const auto mtime = entry.last_write_time(f_ec);
+                        if (!f_ec && mtime <= cutoff) {
+                            to_delete.push_back(entry.path());
+                        }
+                    }
+                }
+                for (const auto& p : to_delete) {
+                    std::error_code rm_ec;
+                    const uint64_t sz = static_cast<uint64_t>(fs::file_size(p, rm_ec));
+                    const uint64_t safe_sz = rm_ec ? 0ULL : sz;
+                    if (fs::remove(p, rm_ec) && !rm_ec) {
+                        freed_bytes += safe_sz;
+                        ++deleted_files;
+                    }
+                }
+                std::sort(subdirs.begin(), subdirs.end(), [](const fs::path& a, const fs::path& b) {
+                    return a.native().size() > b.native().size();
+                });
+                for (const auto& sd : subdirs) {
+                    std::error_code rm_ec;
+                    if (fs::is_empty(sd, rm_ec) && !rm_ec) {
+                        fs::remove(sd, rm_ec);
+                    }
                 }
             }
         }

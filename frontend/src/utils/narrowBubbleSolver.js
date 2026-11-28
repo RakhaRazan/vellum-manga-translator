@@ -605,6 +605,7 @@ function solveDPLayoutAtScale({
   poly,
   bounds,
   pole = null,
+  isPolygonRoom = false,
   fontSize,
   lineHeight,
   fontFamily,
@@ -667,27 +668,70 @@ function solveDPLayoutAtScale({
   const startL = Math.max(1, minLines);
   const endL = Math.max(startL, maxL);
 
+  const effectiveInset =
+    isPolygonRoom && bounds.width >= 24 ? Math.max(4, inset) : inset;
+
   for (let L = startL; L <= endL; L += 1) {
     const totalTextH = L * pitch;
     const verticalOverflow = totalTextH > usableHeight + 0.5;
-    // #6 Polylabel-seeded vertical band centering for non-convex / spiky / cloud bubbles
-    const anchorCenterY =
-      pole &&
-      pole.radius > 0 &&
-      pole.y - totalTextH * 0.5 >= bounds.minY + vInset - 2 &&
-      pole.y + totalTextH * 0.5 <= bounds.maxY - vInset + 2
-        ? pole.y
-        : bounds.minY + bounds.height * 0.5;
-    const vStart = Math.max(
-      bounds.minY,
-      Math.min(bounds.maxY - totalTextH, anchorCenterY - totalTextH * 0.5)
-    );
+    const minStart = bounds.minY;
+    const maxStart = Math.max(minStart, bounds.maxY - totalTextH);
+    const poleY =
+      pole && pole.radius > 0 ? pole.y : bounds.minY + bounds.height * 0.5;
 
-    // Sample all L bands against polygon
-    const bands = new Array(L);
-    for (let li = 0; li < L; li += 1) {
-      const v0 = vStart + li * pitch;
-      bands[li] = samplePolygonBand(poly, bounds, v0, pitch, air, inset);
+    // #6 Deepest wide pocket search for figure-8 / conjoined / irregular polygon rooms:
+    // Slide vertical paragraph placement to maximize the minimum horizontal chord width
+    // across all L lines (avoiding pinched waists), with tie-break near Polylabel y*.
+    let bands = null;
+    if (isPolygonRoom && maxStart > minStart + 1) {
+      const candidateStarts = [
+        Math.max(minStart, Math.min(maxStart, poleY - totalTextH * 0.5)),
+        Math.max(minStart, Math.min(maxStart, bounds.minY + bounds.height * 0.5 - totalTextH * 0.5)),
+      ];
+      const steps = 8;
+      for (let k = 0; k <= steps; k += 1) {
+        candidateStarts.push(minStart + ((maxStart - minStart) * k) / steps);
+      }
+      let bestScore = null;
+      for (let ci = 0; ci < candidateStarts.length; ci += 1) {
+        const candStart = candidateStarts[ci];
+        const candBands = new Array(L);
+        let minW = Infinity;
+        let sumW = 0;
+        for (let li = 0; li < L; li += 1) {
+          const b = samplePolygonBand(poly, bounds, candStart + li * pitch, pitch, air, effectiveInset);
+          candBands[li] = b;
+          if (b.width < minW) minW = b.width;
+          sumW += b.width;
+        }
+        const candCenterY = candStart + totalTextH * 0.5;
+        const distToPole = Math.abs(candCenterY - poleY);
+        const better =
+          !bestScore ||
+          minW > bestScore.minW + 0.5 ||
+          (Math.abs(minW - bestScore.minW) <= 0.5 &&
+            (sumW > bestScore.sumW + 1.0 ||
+              (Math.abs(sumW - bestScore.sumW) <= 1.0 && distToPole < bestScore.distToPole)));
+        if (better) {
+          bestScore = { minW, sumW, distToPole };
+          bands = candBands;
+        }
+      }
+    }
+    if (!bands) {
+      const anchorCenterY =
+        pole &&
+        pole.radius > 0 &&
+        pole.y - totalTextH * 0.5 >= bounds.minY + vInset - 2 &&
+        pole.y + totalTextH * 0.5 <= bounds.maxY - vInset + 2
+          ? pole.y
+          : bounds.minY + bounds.height * 0.5;
+      const vStart = Math.max(minStart, Math.min(maxStart, anchorCenterY - totalTextH * 0.5));
+      bands = new Array(L);
+      for (let li = 0; li < L; li += 1) {
+        const v0 = vStart + li * pitch;
+        bands[li] = samplePolygonBand(poly, bounds, v0, pitch, air, effectiveInset);
+      }
     }
 
     // Lock single vertical center axis
@@ -819,17 +863,25 @@ function solveDPLayoutAtScale({
       const [s, e] = lineRanges[li];
       const { text, width: measuredWidth } = getLineMetrics(s, e);
       const b = bands[li];
-      const room = effectiveWidths[li];
+      const chordWidth = Math.max(0, b.right - b.left);
+      const room = isPolygonRoom ? Math.min(effectiveWidths[li], chordWidth) : effectiveWidths[li];
       if (room <= EPS || measuredWidth > room + 0.25) {
         hasOverflow = true;
       }
 
+      const renderWidth = isPolygonRoom
+        ? Math.max(1, Math.min(chordWidth, Math.max(room, Math.min(measuredWidth, chordWidth))))
+        : Math.max(measuredWidth, room);
+
       let x;
       if (align === 'center') {
-        const half = Math.max(0, room * 0.5);
-        x = roomAxis - half;
+        const half = Math.max(0, renderWidth * 0.5);
+        const idealX = roomAxis - half;
+        x = isPolygonRoom
+          ? Math.max(b.left, Math.min(b.right - renderWidth, idealX))
+          : idealX;
       } else if (align === 'right') {
-        x = b.left;
+        x = isPolygonRoom ? Math.max(b.left, b.right - renderWidth) : b.left;
       } else {
         x = b.left;
       }
@@ -838,7 +890,7 @@ function solveDPLayoutAtScale({
         text,
         x,
         y: b.top,
-        width: Math.max(measuredWidth, room),
+        width: renderWidth,
         roomWidth: room,
         measuredWidth,
         bandLeft: b.left,
@@ -1091,6 +1143,7 @@ export function solveNarrowBubbleLayout({
       poly,
       bounds,
       pole,
+      isPolygonRoom,
       fontSize: fs,
       lineHeight: resolvedLineHeight,
       fontFamily,
@@ -1188,7 +1241,7 @@ export function solveNarrowBubbleLayout({
     // ── Step 7: Emergency below-floor shrink fallback (never spill outside ink walls)
     if (!chosen) {
       const segs = enableHyphenation ? getHyphenSegments() : wholeWordSegments;
-      const minScale = Math.min(COPYFIT_FLOOR, Math.max(0.25, hardMinFont / targetFontSize));
+      const minScale = Math.min(COPYFIT_FLOOR, Math.max(0.18, Math.min(hardMinFont, 6) / targetFontSize));
       const emergency =
         minScale < COPYFIT_FLOOR
           ? shrinkWithSweepAndBinaryHalving(

@@ -473,6 +473,68 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                 ctx.detector_v2->load(v2_cfg);
                 v2_res = vellum::detector::AdaptiveTiler::detectPage(
                     *ctx.detector_v2, rgb_ptr, img_w, img_h, upload.filename, v2_cfg);
+
+                // Borderless Text Rescue: when YOLO11m-Seg runs alongside installed comictextdetector.pt.onnx,
+                // rescue missed white-outlined / borderless dialogue over halftone screentone (non-overlapping only).
+                const bool enable_borderless_rescue = current_settings.value("enable_borderless_rescue", true);
+                const bool has_non_sfx = std::any_of(
+                    v2_res.detections.begin(), v2_res.detections.end(),
+                    [](const vellum::detector::BubbleDetection& d) {
+                        return d.class_id != vellum::detector::ClassId::SfxIgnore;
+                    });
+                if (target_backend == vellum::detector::BackendType::Yolo11Seg &&
+                    ctx.detector &&
+                    (enable_borderless_rescue || !has_non_sfx) &&
+                    ctx.model_manager->resolve_detector_model("comic-text-detector", false).has_value()) {
+                    try {
+                        pipeline::DetectionOptions ctd_opts = opts;
+                        ctd_opts.detection_model = "comic-text-detector";
+                        ctd_opts.detector_backend = "ctd";
+                        ctd_opts.allow_model_fallback = false;
+                        ctd_opts.auto_unload = !keep_hint.keep_alive.value_or(false);
+                        const auto ctd_res = ctx.detector->detect_rgb(rgb_ptr, img_w, img_h, ctd_opts);
+                        int next_id = static_cast<int>(v2_res.detections.size());
+                        for (const auto& cb : ctd_res.bubbles) {
+                            const float cx1 = static_cast<float>(cb.bbox[0]);
+                            const float cy1 = static_cast<float>(cb.bbox[1]);
+                            const float cx2 = static_cast<float>(cb.bbox[2]);
+                            const float cy2 = static_cast<float>(cb.bbox[3]);
+                            const float carea = std::max(1.0f, (cx2 - cx1) * (cy2 - cy1));
+                            bool overlaps = false;
+                            for (const auto& existing : v2_res.detections) {
+                                const float ix1 = std::max(cx1, existing.bbox.x1);
+                                const float iy1 = std::max(cy1, existing.bbox.y1);
+                                const float ix2 = std::min(cx2, existing.bbox.x2);
+                                const float iy2 = std::min(cy2, existing.bbox.y2);
+                                if (ix2 <= ix1 || iy2 <= iy1) continue;
+                                const float inter = (ix2 - ix1) * (iy2 - iy1);
+                                const float earea = std::max(1.0f, existing.bbox.area());
+                                const float iou = inter / std::max(1.0f, carea + earea - inter);
+                                const float ioa = inter / std::min(carea, earea);
+                                if (iou >= 0.20f || ioa >= 0.35f) {
+                                    overlaps = true;
+                                    break;
+                                }
+                            }
+                            if (overlaps) continue;
+                            vellum::detector::BubbleDetection rescued;
+                            rescued.id = next_id++;
+                            rescued.reading_order = next_id;
+                            rescued.class_id = vellum::detector::ClassId::BorderlessDialogue;
+                            rescued.class_name = "BorderlessDialogue";
+                            rescued.confidence = cb.confidence;
+                            rescued.bbox = vellum::detector::BBox{cx1, cy1, cx2, cy2};
+                            rescued.safe_bbox = vellum::detector::BBox{
+                                static_cast<float>(cb.safe_bbox[0]),
+                                static_cast<float>(cb.safe_bbox[1]),
+                                static_cast<float>(cb.safe_bbox[2]),
+                                static_cast<float>(cb.safe_bbox[3])};
+                            v2_res.detections.push_back(std::move(rescued));
+                        }
+                    } catch (...) {
+                        // Best-effort borderless rescue; never fail primary YOLO detection
+                    }
+                }
             }
             if (!v2_cfg.export_dir.empty()) {
                 vellum::detector::exportPageArtifacts(v2_res, rgb_ptr, img_w, img_h, v2_cfg);
@@ -718,6 +780,19 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             parsed_bubbles = pipeline::OcrEngine::parse_bubbles_json(raw_boxes_json);
         } catch (const std::invalid_argument& ex) {
             send_json(res, {{"detail", ex.what()}}, 400);
+            return;
+        }
+
+        if (parsed_bubbles.empty()) {
+            send_json(res, {
+                {"ok", true},
+                {"source_lang", opts.source_lang},
+                {"ocr_model", effective_ocr_model},
+                {"blocks", json::array()},
+                {"bubbles", json::array()},
+                {"count", 0},
+                {"low_confidence_ocr_ids", json::array()},
+            });
             return;
         }
 

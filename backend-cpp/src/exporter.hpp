@@ -58,7 +58,13 @@ std::filesystem::path get_image_cache_dir();
 std::filesystem::path get_thumb_cache_dir();
 std::filesystem::path get_projects_cache_dir();
 std::filesystem::path get_export_sessions_dir();
-void prune_image_cache(const std::filesystem::path& cache_dir, size_t max_files = 50000);
+void prune_image_cache(
+    const std::filesystem::path& cache_dir,
+    size_t max_files = 50000,
+    uint64_t max_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL);
+void prune_stale_exports_dir(
+    const std::filesystem::path& exports_dir,
+    int max_age_hours = 2);
 std::filesystem::path resolve_cached_image_path(const std::string& id_or_url);
 std::vector<uint8_t> get_or_create_cached_thumbnail(
     const std::string& id_or_url,

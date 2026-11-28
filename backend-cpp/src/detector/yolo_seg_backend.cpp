@@ -1270,6 +1270,21 @@ bool Yolo11SegBackend::passesInkCritic(
         bg_luma = static_cast<int>(border_luma[mid]);
     }
 
+    // High-contrast dual-polarity check: white-stroked dark text floating over gray halftone screentone
+    // exhibits BOTH bright white halo pixels (>= 225) and dark glyph ink (<= 70).
+    int bright_halo_px = 0;
+    int dark_glyph_px = 0;
+    for (size_t i = 0; i < gray.size(); ++i) {
+        const int v = static_cast<int>(gray[i]);
+        if (v >= 225) ++bright_halo_px;
+        else if (v <= 70) ++dark_glyph_px;
+    }
+    const float total_px_check = static_cast<float>(gray.size());
+    if (static_cast<float>(bright_halo_px) / total_px_check >= 0.015f &&
+        static_cast<float>(dark_glyph_px) / total_px_check >= 0.010f) {
+        return true;
+    }
+
     const bool dark_bg = (bg_luma < 128);
     const int thresh = dark_bg
         ? std::clamp(bg_luma + 42, 65, 195)

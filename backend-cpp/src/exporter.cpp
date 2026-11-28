@@ -531,14 +531,20 @@ fs::path resolve_pinned_project_image_path(
     return cand;
 }
 
-void prune_image_cache(const fs::path& cache_dir, size_t max_files) {
+void prune_image_cache(const fs::path& cache_dir, size_t max_files, uint64_t max_bytes) {
     // Throttle directory scans during high-volume multi-thousand-page batches
     static std::atomic<uint64_t> s_prune_calls{0};
     if ((s_prune_calls.fetch_add(1, std::memory_order_relaxed) & 63ULL) != 0ULL) {
         return;
     }
+    struct CacheEntry {
+        fs::file_time_type mtime;
+        uint64_t size_bytes;
+        fs::path path;
+    };
     std::error_code ec;
-    std::vector<std::pair<fs::file_time_type, fs::path>> files;
+    std::vector<CacheEntry> files;
+    uint64_t total_bytes = 0;
     for (const auto& entry : fs::directory_iterator(cache_dir, ec)) {
         if (ec) break;
         std::error_code f_ec;
@@ -547,19 +553,69 @@ void prune_image_cache(const fs::path& cache_dir, size_t max_files) {
         if (!ext.empty() && ext.front() == '.') ext.erase(ext.begin());
         if (!is_cacheable_ext(ext)) continue;
         const auto mtime = entry.last_write_time(f_ec);
+        if (f_ec) continue;
+        const uint64_t fsz = static_cast<uint64_t>(entry.file_size(f_ec));
         if (!f_ec) {
-            files.emplace_back(mtime, entry.path());
+            total_bytes += fsz;
+            files.push_back({mtime, fsz, entry.path()});
         }
     }
-    if (files.size() <= max_files) {
+    if (files.size() <= max_files && total_bytes <= max_bytes) {
         return;
     }
-    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
-        return a.first < b.first;
+    std::sort(files.begin(), files.end(), [](const CacheEntry& a, const CacheEntry& b) {
+        return a.mtime < b.mtime;
     });
-    const size_t to_delete = files.size() - max_files;
-    for (size_t i = 0; i < to_delete; ++i) {
-        fs::remove(files[i].second, ec);
+    size_t remaining_files = files.size();
+    uint64_t remaining_bytes = total_bytes;
+    for (const auto& item : files) {
+        if (remaining_files <= max_files && remaining_bytes <= max_bytes) {
+            break;
+        }
+        std::error_code rm_ec;
+        if (fs::remove(item.path, rm_ec) && !rm_ec) {
+            --remaining_files;
+            remaining_bytes = (remaining_bytes >= item.size_bytes) ? (remaining_bytes - item.size_bytes) : 0ULL;
+        }
+    }
+}
+
+void prune_stale_exports_dir(const fs::path& exports_dir, int max_age_hours) {
+    std::error_code ec;
+    if (!fs::is_directory(exports_dir, ec) || ec) {
+        return;
+    }
+    const auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours(std::max(1, max_age_hours));
+    std::vector<fs::path> to_delete_files;
+    std::vector<fs::path> dirs;
+    for (const auto& entry : fs::recursive_directory_iterator(
+             exports_dir, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        std::error_code f_ec;
+        if (entry.is_directory(f_ec) && !f_ec) {
+            dirs.push_back(entry.path());
+            continue;
+        }
+        if (!entry.is_regular_file(f_ec) || f_ec) continue;
+        const std::string fname = util::path_to_utf8(entry.path().filename());
+        if (fname == ".gitkeep") continue;
+        const auto mtime = entry.last_write_time(f_ec);
+        if (!f_ec && mtime <= cutoff) {
+            to_delete_files.push_back(entry.path());
+        }
+    }
+    for (const auto& p : to_delete_files) {
+        std::error_code rm_ec;
+        fs::remove(p, rm_ec);
+    }
+    std::sort(dirs.begin(), dirs.end(), [](const fs::path& a, const fs::path& b) {
+        return a.native().size() > b.native().size();
+    });
+    for (const auto& d : dirs) {
+        std::error_code rm_ec;
+        if (fs::is_empty(d, rm_ec) && !rm_ec) {
+            fs::remove(d, rm_ec);
+        }
     }
 }
 
@@ -797,7 +853,7 @@ std::vector<uint8_t> get_or_create_cached_thumbnail(
             ofs.write(reinterpret_cast<const char*>(jpg_out.data()),
                       static_cast<std::streamsize>(jpg_out.size()));
         }
-        prune_image_cache(thumb_dir, 4000);
+        prune_image_cache(thumb_dir, 4000, 512ULL * 1024ULL * 1024ULL);
     }
 
     return jpg_out;
@@ -1814,6 +1870,7 @@ void build_cbz_to_file(
     }
     mz_zip_writer_end(&zip);
     finalized = true;
+    prune_stale_exports_dir(get_export_sessions_dir(), 2);
 }
 
 void build_pdf_to_file(
@@ -2036,6 +2093,7 @@ void build_pdf_to_file(
     if (!ofs.good()) {
         throw ComicExportError("Failed to flush PDF file to disk.");
     }
+    prune_stale_exports_dir(get_export_sessions_dir(), 2);
 }
 
 std::vector<uint8_t> build_zip_from_named_buffers(

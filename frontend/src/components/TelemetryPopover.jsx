@@ -43,9 +43,12 @@ export default function TelemetryPopover({
   }, [apiBaseUrl]);
 
   useEffect(() => {
-    if (isOpen) {
+    if (!isOpen) return undefined;
+    fetchTelemetry();
+    const timer = window.setInterval(() => {
       fetchTelemetry();
-    }
+    }, 2000);
+    return () => window.clearInterval(timer);
   }, [isOpen, fetchTelemetry]);
 
   if (!isOpen) return null;
@@ -62,7 +65,9 @@ export default function TelemetryPopover({
   const kvHitPct = Number(
     data?.kv_cache_hit_pct ?? data?.cache_hit_pct ?? 0
   );
-  const pagesPerMin = Number(data?.pages_per_min ?? 0);
+  const pagesPerMin = Number(
+    data?.throughput_pages_per_min ?? data?.pages_per_min ?? 0
+  );
   const numericRate = Math.max(0, Number(ratePer1M) || 0);
   const estimatedCost = isLocal ? 0 : (totalTokens / 1_000_000) * numericRate;
 

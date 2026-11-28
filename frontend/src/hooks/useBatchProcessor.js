@@ -314,6 +314,7 @@ export function useBatchProcessor({
               maskId: data.mask_id || null,
               maskUrl: resolveBackendUrl(data.mask_url || data.mask, apiBaseUrl),
               blocks: detectedBlocks,
+              detected: true,
               sourceLang: data.source_lang || src,
             },
             { recordHistory: !batchOpts?.isBatch }
@@ -331,6 +332,14 @@ export function useBatchProcessor({
 
         if (stage === 'ocr') {
           if (targetBlocks.length === 0) {
+            if (currentPage.detected || batchOpts?.isBatch || currentPage.maskUrl) {
+              updatePage(
+                pageId,
+                { status: 'done', activeStage: null, error: null },
+                { recordHistory: false }
+              );
+              return;
+            }
             throw new Error('No bounding boxes available for OCR. Run Detection first.');
           }
           const imageFile = await resolvePageImageFile(currentPage);
