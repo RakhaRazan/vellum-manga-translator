@@ -78,6 +78,7 @@ export default function StatusBar({
     pipelineBaseUrl,
     apiBaseUrl,
     activePage,
+    anyPageProcessing,
     undoCount,
   } = useEditorStore(
     useShallow((s) => ({
@@ -100,6 +101,7 @@ export default function StatusBar({
       pipelineBaseUrl: s.pipelineConfig.baseUrl,
       apiBaseUrl: s.pipelineConfig.apiBaseUrl,
       activePage: s.pages.find((p) => p.id === s.activePageId) || null,
+      anyPageProcessing: s.pages.some((p) => p.status === 'processing'),
       undoCount: s.history.past.length,
     }))
   );
@@ -175,6 +177,7 @@ export default function StatusBar({
     : `LLM Provider: ${providerDisplayName} (Offline)\nEndpoint: ${llmEndpoint}\n${lmStudio?.error || 'Click to retry connection'}`;
 
   const activePageStatus = activePage?.status;
+  const isProcessing = activePageStatus === 'processing' || anyPageProcessing;
   useEffect(() => {
     if (!apiBaseUrl) return undefined;
     let cancelled = false;
@@ -188,16 +191,16 @@ export default function StatusBar({
         // ignore transient errors
       }
     };
-    if (activePageStatus === 'processing' || activePageStatus === 'done' || telemetryOpen) {
+    if (isProcessing || activePageStatus === 'done' || telemetryOpen) {
       poll();
     }
-    if (activePageStatus !== 'processing') return undefined;
+    if (!isProcessing) return undefined;
     const id = window.setInterval(poll, 3000);
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [apiBaseUrl, activePageStatus, telemetryOpen]);
+  }, [apiBaseUrl, isProcessing, activePageStatus, telemetryOpen]);
 
   const liveTotalTokens = Number(
     liveTelemetry?.total_tokens ??

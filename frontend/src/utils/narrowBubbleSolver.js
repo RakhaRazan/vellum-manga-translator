@@ -245,41 +245,47 @@ export function scanlinePolygonInterval(poly, y, preferCenterX = null) {
 }
 
 /**
- * Sample horizontal room width across a candidate line band `[v0 - air, v0 + pitch + air]`.
- *
- * Intersects at:
- *  - 5 evenly-spaced interior points inside the band
- *  - PLUS all polygon vertices whose Y lies inside the band (nudged +/- eps to capture
- *    inward concave vertices and sharp bubble tails)
- *
- * Returns `{ left, right, width, top, bottom }` after applying `inset` on both sides.
+ * Build an inscribed ellipse polygon inside `[0, 0, boxW, boxH]`.
  */
-export function samplePolygonBand(poly, bounds, v0, pitch, air, inset) {
+function makeInscribedEllipsePolygon(boxW, boxH, numPoints = 24) {
+  const cx = boxW * 0.5;
+  const cy = boxH * 0.5;
+  const rx = Math.max(1, boxW * 0.5);
+  const ry = Math.max(1, boxH * 0.5);
+  const pts = [];
+  for (let i = 0; i < numPoints; i += 1) {
+    const theta = (2 * Math.PI * i) / numPoints;
+    pts.push([cx + rx * Math.cos(theta), cy + ry * Math.sin(theta)]);
+  }
+  return pts;
+}
+
+/**
+ * Sample horizontal room width across a candidate line band `[v0 - air, v0 + pitch + air]`.
+ * Strictly returns `{ valid: false, width: 0 }` if ANY scanline misses `poly`
+ * (NEVER falls back to `boxW` outside the polygon).
+ */
+export function samplePolygonBand(poly, boxW, boxH, v0, pitch, air, wallPad, preferCenterX = null) {
+  if (v0 < -EPS || v0 + pitch > boxH + EPS) {
+    return { left: 0, right: 0, width: 0, valid: false, top: v0, bottom: v0 + pitch };
+  }
+
   const bandTop = v0 - air;
   const bandBottom = v0 + pitch + air;
   const bandSpan = Math.max(EPS, bandBottom - bandTop);
-
-  // If band extends outside the polygon's vertical range, clamp interior check:
-  // if the core line [v0, v0 + pitch] itself is outside [minY, maxY], width is 0.
-  if (v0 < bounds.minY - EPS || v0 + pitch > bounds.maxY + EPS) {
-    return { left: bounds.centerX, right: bounds.centerX, width: 0, top: v0, bottom: v0 + pitch };
-  }
-
-  const clampedTop = Math.max(bounds.minY + EPS, bandTop);
-  const clampedBottom = Math.min(bounds.maxY - EPS, bandBottom);
+  const clampedTop = Math.max(EPS, bandTop);
+  const clampedBottom = Math.min(boxH - EPS, bandBottom);
   if (clampedBottom <= clampedTop) {
-    return { left: bounds.centerX, right: bounds.centerX, width: 0, top: v0, bottom: v0 + pitch };
+    return { left: 0, right: 0, width: 0, valid: false, top: v0, bottom: v0 + pitch };
   }
 
   const sampleYs = [];
-  // 5 evenly-spaced interior points
   for (let k = 1; k <= 5; k += 1) {
     const frac = k / 6;
     const sy = Math.min(clampedBottom, Math.max(clampedTop, bandTop + frac * bandSpan));
     sampleYs.push(sy);
   }
 
-  // PLUS all polygon vertices inside [bandTop, bandBottom]
   for (let i = 0; i < poly.length; i += 1) {
     const vy = poly[i][1];
     if (vy >= bandTop && vy <= bandBottom) {
@@ -292,26 +298,30 @@ export function samplePolygonBand(poly, bounds, v0, pitch, air, inset) {
 
   let intersectLeft = -Infinity;
   let intersectRight = Infinity;
+  const centerRef = preferCenterX !== null ? preferCenterX : boxW * 0.5;
 
   for (let i = 0; i < sampleYs.length; i += 1) {
-    const iv = scanlinePolygonInterval(poly, sampleYs[i], bounds.centerX);
+    const iv = scanlinePolygonInterval(poly, sampleYs[i], centerRef);
     if (!iv) {
-      return { left: bounds.centerX, right: bounds.centerX, width: 0, top: v0, bottom: v0 + pitch };
+      return { left: 0, right: 0, width: 0, valid: false, top: v0, bottom: v0 + pitch };
     }
     if (iv[0] > intersectLeft) intersectLeft = iv[0];
     if (iv[1] < intersectRight) intersectRight = iv[1];
     if (intersectRight <= intersectLeft) {
-      return { left: bounds.centerX, right: bounds.centerX, width: 0, top: v0, bottom: v0 + pitch };
+      return { left: 0, right: 0, width: 0, valid: false, top: v0, bottom: v0 + pitch };
     }
   }
 
-  const left = intersectLeft + inset;
-  const right = intersectRight - inset;
-  const width = Math.max(0, right - left);
+  const left = Math.max(wallPad, intersectLeft + wallPad);
+  const right = Math.min(boxW - wallPad, intersectRight - wallPad);
+  if (right <= left + EPS) {
+    return { left: 0, right: 0, width: 0, valid: false, top: v0, bottom: v0 + pitch };
+  }
   return {
     left,
     right,
-    width,
+    width: right - left,
+    valid: true,
     top: v0,
     bottom: v0 + pitch,
   };
@@ -603,9 +613,9 @@ function buildLineString(segments, start, end) {
 function solveDPLayoutAtScale({
   segments,
   poly,
-  bounds,
+  boxW,
+  boxH,
   pole = null,
-  isPolygonRoom = false,
   fontSize,
   lineHeight,
   fontFamily,
@@ -621,15 +631,55 @@ function solveDPLayoutAtScale({
       cost: 0,
       fontSize,
       pitch: fontSize * lineHeight,
-      roomAxis: bounds.centerX,
+      roomAxis: boxW * 0.5,
       lines: [],
     };
   }
 
   const pitch = fontSize * lineHeight;
-  const air = Math.max(0.75, Math.min(fontSize * 0.12, inset * 0.35));
-  const vInset = Math.max(0, Math.min(inset * 0.5, bounds.height * 0.12));
-  const usableHeight = Math.max(0, bounds.height - 2 * vInset);
+  const wallPad = Math.max(4, Math.min(10, boxW * 0.06), inset);
+  const padY = Math.max(4, Math.min(10, boxH * 0.05));
+  const air = Math.max(0.75, Math.min(fontSize * 0.12, wallPad * 0.35));
+
+  // Compute valid interior vertical range [innerTop, innerBot] strictly inside BOTH
+  // box-local `poly` and `[padY, boxH - padY]`
+  const poleX = pole && Number.isFinite(pole.x) ? pole.x : boxW * 0.5;
+  const poleY = pole && pole.radius > 0 ? pole.y : boxH * 0.5;
+  let innerTop = Infinity;
+  let innerBot = -Infinity;
+  let maxChordWidth = 0;
+  const vScanSteps = 48;
+  const vScanStart = padY;
+  const vScanEnd = Math.max(padY + 1, boxH - padY);
+  for (let k = 0; k <= vScanSteps; k += 1) {
+    const sy = vScanStart + ((vScanEnd - vScanStart) * k) / vScanSteps;
+    const iv = scanlinePolygonInterval(poly, sy, poleX);
+    if (iv) {
+      const span = iv[1] - iv[0];
+      if (span >= 2 * wallPad + 4) {
+        if (sy < innerTop) innerTop = sy;
+        if (sy > innerBot) innerBot = sy;
+        if (span > maxChordWidth) maxChordWidth = span;
+      }
+    }
+  }
+  if (!Number.isFinite(innerTop) || innerBot <= innerTop) {
+    innerTop = padY;
+    innerBot = Math.max(padY + 1, boxH - padY);
+  }
+
+  const midY = (innerTop + innerBot) * 0.5;
+  const midIv = scanlinePolygonInterval(poly, midY, poleX);
+  const midChordWidth = midIv ? midIv[1] - midIv[0] : 0;
+
+  // Vertical anchor rule: center at midY for normal oval/single-lobe bubbles;
+  // only shift toward Polylabel py when midY falls on a pinched waist.
+  const useMidAnchor = maxChordWidth > EPS && midChordWidth >= 0.72 * maxChordWidth;
+  const anchorY = useMidAnchor
+    ? midY
+    : Math.max(innerTop, Math.min(innerBot, poleY));
+
+  const usableHeight = Math.max(1, innerBot - innerTop);
 
   // Count mandatory hard line breaks
   let minLines = 1;
@@ -668,78 +718,41 @@ function solveDPLayoutAtScale({
   const startL = Math.max(1, minLines);
   const endL = Math.max(startL, maxL);
 
-  const effectiveInset =
-    isPolygonRoom && bounds.width >= 24 ? Math.max(4, inset) : inset;
-
   for (let L = startL; L <= endL; L += 1) {
     const totalTextH = L * pitch;
     const verticalOverflow = totalTextH > usableHeight + 0.5;
-    const minStart = bounds.minY;
-    const maxStart = Math.max(minStart, bounds.maxY - totalTextH);
-    const poleY =
-      pole && pole.radius > 0 ? pole.y : bounds.minY + bounds.height * 0.5;
+    const maxStartY = Math.max(innerTop, innerBot - totalTextH);
+    const startY = Math.max(innerTop, Math.min(maxStartY, anchorY - totalTextH * 0.5));
 
-    // #6 Deepest wide pocket search for figure-8 / conjoined / irregular polygon rooms:
-    // Slide vertical paragraph placement to maximize the minimum horizontal chord width
-    // across all L lines (avoiding pinched waists), with tie-break near Polylabel y*.
-    let bands = null;
-    if (isPolygonRoom && maxStart > minStart + 1) {
-      const candidateStarts = [
-        Math.max(minStart, Math.min(maxStart, poleY - totalTextH * 0.5)),
-        Math.max(minStart, Math.min(maxStart, bounds.minY + bounds.height * 0.5 - totalTextH * 0.5)),
-      ];
-      const steps = 8;
-      for (let k = 0; k <= steps; k += 1) {
-        candidateStarts.push(minStart + ((maxStart - minStart) * k) / steps);
-      }
-      let bestScore = null;
-      for (let ci = 0; ci < candidateStarts.length; ci += 1) {
-        const candStart = candidateStarts[ci];
-        const candBands = new Array(L);
-        let minW = Infinity;
-        let sumW = 0;
-        for (let li = 0; li < L; li += 1) {
-          const b = samplePolygonBand(poly, bounds, candStart + li * pitch, pitch, air, effectiveInset);
-          candBands[li] = b;
-          if (b.width < minW) minW = b.width;
-          sumW += b.width;
-        }
-        const candCenterY = candStart + totalTextH * 0.5;
-        const distToPole = Math.abs(candCenterY - poleY);
-        const better =
-          !bestScore ||
-          minW > bestScore.minW + 0.5 ||
-          (Math.abs(minW - bestScore.minW) <= 0.5 &&
-            (sumW > bestScore.sumW + 1.0 ||
-              (Math.abs(sumW - bestScore.sumW) <= 1.0 && distToPole < bestScore.distToPole)));
-        if (better) {
-          bestScore = { minW, sumW, distToPole };
-          bands = candBands;
-        }
-      }
-    }
-    if (!bands) {
-      const anchorCenterY =
-        pole &&
-        pole.radius > 0 &&
-        pole.y - totalTextH * 0.5 >= bounds.minY + vInset - 2 &&
-        pole.y + totalTextH * 0.5 <= bounds.maxY - vInset + 2
-          ? pole.y
-          : bounds.minY + bounds.height * 0.5;
-      const vStart = Math.max(minStart, Math.min(maxStart, anchorCenterY - totalTextH * 0.5));
-      bands = new Array(L);
-      for (let li = 0; li < L; li += 1) {
-        const v0 = vStart + li * pitch;
-        bands[li] = samplePolygonBand(poly, bounds, v0, pitch, air, effectiveInset);
+    // Anchor horizontal scanline selection to the lobe containing the placed paragraph center
+    const placedMidY = Math.max(innerTop, Math.min(innerBot, startY + totalTextH * 0.5));
+    const anchorIv = scanlinePolygonInterval(poly, placedMidY, poleX);
+    const lobeCenterX = anchorIv ? (anchorIv[0] + anchorIv[1]) * 0.5 : poleX;
+
+    const bands = new Array(L);
+    let commonLeft = -Infinity;
+    let commonRight = Infinity;
+    let allValid = true;
+    for (let li = 0; li < L; li += 1) {
+      const b = samplePolygonBand(poly, boxW, boxH, startY + li * pitch, pitch, air, wallPad, lobeCenterX);
+      bands[li] = b;
+      if (!b.valid) {
+        allValid = false;
+      } else {
+        if (b.left > commonLeft) commonLeft = b.left;
+        if (b.right < commonRight) commonRight = b.right;
       }
     }
 
-    // Lock single vertical center axis
-    const { roomAxis, bandWidths } = computeRoomAxis(
+    // Lock single vertical center axis inside the actual lobe
+    const hasCommonBand = allValid && commonRight > commonLeft + EPS;
+    const commonAxisX = hasCommonBand ? (commonLeft + commonRight) * 0.5 : lobeCenterX;
+    const { roomAxis: computedAxis, bandWidths } = computeRoomAxis(
       bands,
-      pole && pole.radius > 0 ? pole.x : bounds.centerX,
-      pole && pole.radius > 0 ? pole.x : null
+      commonAxisX,
+      commonAxisX
     );
+    const roomAxis = hasCommonBand ? commonAxisX : computedAxis;
 
     // Choose effective room width per band based on alignment
     const effectiveWidths =
@@ -863,27 +876,25 @@ function solveDPLayoutAtScale({
       const [s, e] = lineRanges[li];
       const { text, width: measuredWidth } = getLineMetrics(s, e);
       const b = bands[li];
-      const chordWidth = Math.max(0, b.right - b.left);
-      const room = isPolygonRoom ? Math.min(effectiveWidths[li], chordWidth) : effectiveWidths[li];
-      if (room <= EPS || measuredWidth > room + 0.25) {
+      const chordWidth = b.valid ? Math.max(0, b.right - b.left) : 0;
+      const room = Math.min(effectiveWidths[li], chordWidth);
+      if (!b.valid || chordWidth <= EPS || measuredWidth > chordWidth + 0.25) {
         hasOverflow = true;
       }
 
-      const renderWidth = isPolygonRoom
-        ? Math.max(1, Math.min(chordWidth, Math.max(room, Math.min(measuredWidth, chordWidth))))
-        : Math.max(measuredWidth, room);
+      const renderWidth = Math.max(1, Math.min(chordWidth, measuredWidth));
 
       let x;
       if (align === 'center') {
         const half = Math.max(0, renderWidth * 0.5);
         const idealX = roomAxis - half;
-        x = isPolygonRoom
+        x = chordWidth > EPS
           ? Math.max(b.left, Math.min(b.right - renderWidth, idealX))
-          : idealX;
+          : Math.max(wallPad, (boxW - renderWidth) * 0.5);
       } else if (align === 'right') {
-        x = isPolygonRoom ? Math.max(b.left, b.right - renderWidth) : b.left;
+        x = chordWidth > EPS ? Math.max(b.left, b.right - renderWidth) : wallPad;
       } else {
-        x = b.left;
+        x = chordWidth > EPS ? b.left : wallPad;
       }
 
       lines[li] = {
@@ -922,17 +933,17 @@ function solveDPLayoutAtScale({
     cost: OVERFLOW_PENALTY,
     fontSize,
     pitch,
-    roomAxis: bounds.centerX,
+    roomAxis: boxW * 0.5,
     lines: [
       {
         text: buildLineString(segments, 0, segments.length),
-        x: bounds.minX + inset,
-        y: bounds.minY + (bounds.height - pitch) * 0.5,
-        width: Math.max(1, bounds.width - 2 * inset),
-        roomWidth: Math.max(1, bounds.width - 2 * inset),
+        x: wallPad,
+        y: Math.max(padY, (boxH - pitch) * 0.5),
+        width: Math.max(1, boxW - 2 * wallPad),
+        roomWidth: Math.max(1, boxW - 2 * wallPad),
         measuredWidth: measureFn(buildLineString(segments, 0, segments.length)),
-        bandLeft: bounds.minX + inset,
-        bandRight: bounds.maxX - inset,
+        bandLeft: wallPad,
+        bandRight: Math.max(wallPad + 1, boxW - wallPad),
       },
     ],
   };
@@ -1042,22 +1053,36 @@ export function solveNarrowBubbleLayout({
   fontRenderKey = '',
 } = {}) {
   const cleanText = String(text || '').trim();
-  const normalizedPoly = normalizePolygon(roomPolygon);
-  const isPolygonRoom = Boolean(normalizedPoly);
-  const fallbackPoly = rectToPolygon(safeBbox) || rectToPolygon(box) || [
-    [0, 0],
-    [140, 0],
-    [140, 60],
-    [0, 60],
-  ];
-  const poly = normalizedPoly || fallbackPoly;
-  const bounds = getPolygonBounds(poly);
-  const pole = isPolygonRoom ? polylabel(poly, 1.0) : null;
+  const rawPoly = normalizePolygon(roomPolygon);
+  const safeRectPoly = rectToPolygon(safeBbox);
+  const boxRectPoly = rectToPolygon(box);
+  const refBounds = getPolygonBounds(boxRectPoly || safeRectPoly || rawPoly || [[0, 0], [140, 0], [140, 60], [0, 60]]);
 
-  const originX = box ? Number(box.x) || 0 : bounds.minX;
-  const originY = box ? Number(box.y) || 0 : bounds.minY;
-  const boxW = box ? Math.max(1, Number(box.width) || bounds.width) : bounds.width;
-  const boxH = box ? Math.max(1, Number(box.height) || bounds.height) : bounds.height;
+  const originX = box ? Number(box.x) || 0 : refBounds.minX;
+  const originY = box ? Number(box.y) || 0 : refBounds.minY;
+  const boxW = box ? Math.max(1, Number(box.width) || refBounds.width) : Math.max(1, refBounds.width);
+  const boxH = box ? Math.max(1, Number(box.height) || refBounds.height) : Math.max(1, refBounds.height);
+
+  // Normalize room_polygon into box-local coordinates [0..boxW, 0..boxH] ONCE.
+  // Fall back to a clean inscribed ellipse if missing, < 3 points, or < 25% overlap.
+  let poly = null;
+  let isPolygonRoom = false;
+  if (rawPoly && rawPoly.length >= 3) {
+    const localCandidate = rawPoly.map(([px, py]) => [px - originX, py - originY]);
+    const cBounds = getPolygonBounds(localCandidate);
+    const interW = Math.max(0, Math.min(cBounds.maxX, boxW) - Math.max(cBounds.minX, 0));
+    const interH = Math.max(0, Math.min(cBounds.maxY, boxH) - Math.max(cBounds.minY, 0));
+    const interArea = interW * interH;
+    const minArea = Math.max(1, Math.min(cBounds.width * cBounds.height, boxW * boxH));
+    if (interArea / minArea >= 0.25) {
+      poly = localCandidate;
+      isPolygonRoom = true;
+    }
+  }
+  if (!poly) {
+    poly = makeInscribedEllipsePolygon(boxW, boxH);
+  }
+  const pole = polylabel(poly, 1.0);
 
   const targetFontSize = Math.max(8, Number(baseFontSize) || 18);
   const hardMinFont = Math.max(7, Math.min(targetFontSize, Number(minFontSize) || 10));
@@ -1066,7 +1091,7 @@ export function solveNarrowBubbleLayout({
   const baseInset =
     typeof inset === 'number' && Number.isFinite(inset)
       ? Math.max(0, inset)
-      : Math.max(2, Math.min(bounds.width * 0.08, 4 + strokePad * 0.5));
+      : Math.max(4, Math.min(boxW * 0.06, 4 + strokePad * 0.5));
 
   if (!cleanText) {
     return {
@@ -1074,8 +1099,8 @@ export function solveNarrowBubbleLayout({
       scale: 1.0,
       lineHeight: resolvedLineHeight,
       pitch: targetFontSize * resolvedLineHeight,
-      roomAxis: bounds.centerX,
-      localAxisX: bounds.centerX - originX,
+      roomAxis: originX + boxW * 0.5,
+      localAxisX: boxW * 0.5,
       lines: [],
       joinedText: '',
       overflow: false,
@@ -1089,7 +1114,8 @@ export function solveNarrowBubbleLayout({
   const useCache = typeof measureText !== 'function';
   let cacheKey = null;
   if (useCache) {
-    const polySig = makePolygonSignature(poly, originX, originY);
+    // poly is already in box-local coordinates, so pass (0, 0)
+    const polySig = makePolygonSignature(poly, 0, 0);
     cacheKey = [
       cleanText,
       Math.round(boxW * 2),
@@ -1141,9 +1167,9 @@ export function solveNarrowBubbleLayout({
     return solveDPLayoutAtScale({
       segments: segs,
       poly,
-      bounds,
+      boxW,
+      boxH,
       pole,
-      isPolygonRoom,
       fontSize: fs,
       lineHeight: resolvedLineHeight,
       fontFamily,
@@ -1265,17 +1291,17 @@ export function solveNarrowBubbleLayout({
   const finalFontSize = Math.max(6, Math.round(chosen.fontSize));
   const finalLines = chosen.lines.map((l) => ({
     text: l.text,
-    x: l.x,
-    y: l.y,
-    localX: l.x - originX,
-    localY: l.y - originY,
+    x: originX + l.x,
+    y: originY + l.y,
+    localX: l.x,
+    localY: l.y,
     width: l.width,
     roomWidth: l.roomWidth,
     measuredWidth: l.measuredWidth,
-    bandLeft: l.bandLeft,
-    bandRight: l.bandRight,
-    localBandLeft: l.bandLeft - originX,
-    localBandRight: l.bandRight - originX,
+    bandLeft: originX + l.bandLeft,
+    bandRight: originX + l.bandRight,
+    localBandLeft: l.bandLeft,
+    localBandRight: l.bandRight,
   }));
 
   const result = {
@@ -1283,8 +1309,8 @@ export function solveNarrowBubbleLayout({
     scale: chosenScale,
     lineHeight: resolvedLineHeight,
     pitch: finalFontSize * resolvedLineHeight,
-    roomAxis: chosen.roomAxis,
-    localAxisX: chosen.roomAxis - originX,
+    roomAxis: originX + chosen.roomAxis,
+    localAxisX: chosen.roomAxis,
     lines: finalLines,
     joinedText: finalLines.map((l) => l.text).join('\n'),
     overflow: Boolean(chosen.overflow),

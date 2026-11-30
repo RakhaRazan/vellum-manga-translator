@@ -11,7 +11,7 @@ function formatBytes(bytes) {
 }
 
 export default function StorageAboutTab({ ctx }) {
-  const { apiBaseUrl } = ctx;
+  const { apiBaseUrl, activeProjectId = '' } = ctx;
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(false);
   const [cleaning, setCleaning] = useState(false);
@@ -38,11 +38,7 @@ export default function StorageAboutTab({ ctx }) {
     loadStats();
   }, [loadStats]);
 
-  const handleCleanup = async (maxAgeDays = 7) => {
-    const confirmMsg =
-      maxAgeDays === 0
-        ? 'Delete ALL temporary files in cache/images, cache/thumbs, and cache/exports? (Models, fonts, settings, and pinned projects stay untouched.)'
-        : 'Delete temporary cache files older than 7 days?';
+  const handleCleanup = async ({ maxAgeDays = 7, targets = ['cache'], excludeProjectId = '', confirmMsg }) => {
     if (!window.confirm(confirmMsg)) return;
     setCleaning(true);
     setFeedback(null);
@@ -50,13 +46,20 @@ export default function StorageAboutTab({ ctx }) {
       const resp = await fetch(`${apiBaseUrl}/api/storage/cleanup`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ max_age_days: maxAgeDays, targets: ['cache'] }),
+        body: JSON.stringify({
+          max_age_days: maxAgeDays,
+          targets,
+          exclude_project_id: excludeProjectId,
+        }),
       });
       if (!resp.ok) throw new Error(`Cleanup HTTP ${resp.status}`);
       const json = await resp.json();
+      const filesCount = Number(json.deleted_files ?? 0).toLocaleString();
+      const foldersCount = Number(json.deleted_folders ?? 0);
+      const folderSuffix = foldersCount > 0 ? ` and ${foldersCount.toLocaleString()} folders` : '';
       setFeedback({
         type: 'success',
-        text: `Cleaned ${json.deleted_files ?? 0} files (${formatBytes(json.freed_bytes ?? 0)} freed).`,
+        text: `Cleaned ${filesCount} files${folderSuffix} (${formatBytes(json.freed_bytes ?? 0)} freed).`,
       });
       await loadStats();
     } catch (err) {
@@ -168,28 +171,79 @@ export default function StorageAboutTab({ ctx }) {
               );
             })}
 
-            <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-studio-border">
-              <span className="text-[11px] font-mono text-studio-text-muted">
-                Total: {formatBytes(rawTotalBytes)}
-              </span>
-              <div className="flex flex-wrap items-center gap-1.5">
+            <div className="pt-2.5 flex flex-col gap-2 border-t border-studio-border">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-mono text-studio-text-muted">
+                  Total: {formatBytes(rawTotalBytes)}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   disabled={cleaning}
-                  onClick={() => handleCleanup(7)}
-                  className="studio-btn h-7 px-2.5 text-xs gap-1.5 text-amber-300"
+                  onClick={() =>
+                    handleCleanup({
+                      maxAgeDays: 7,
+                      targets: ['cache', 'projects_cache'],
+                      excludeProjectId: activeProjectId || '',
+                      confirmMsg:
+                        'Delete temporary cache and inactive project cache files older than 7 days? (Your active workspace, models, fonts, and settings stay untouched.)',
+                    })
+                  }
+                  className="studio-btn h-7 px-2.5 text-xs gap-1.5 text-studio-warning"
                 >
                   {cleaning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-                  <span>Clean Cache &gt; 7 Days</span>
+                  <span>Clean &gt; 7 Days</span>
                 </button>
                 <button
                   type="button"
                   disabled={cleaning}
-                  onClick={() => handleCleanup(0)}
-                  className="studio-btn h-7 px-2.5 text-xs gap-1.5 text-rose-300"
+                  onClick={() =>
+                    handleCleanup({
+                      maxAgeDays: 0,
+                      targets: ['cache'],
+                      confirmMsg:
+                        'Delete ALL temporary files in cache/images, cache/thumbs, and cache/exports? (Models, fonts, settings, and pinned projects stay untouched.)',
+                    })
+                  }
+                  className="studio-btn h-7 px-2.5 text-xs gap-1.5 text-studio-text"
                 >
                   {cleaning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-                  <span>Clear All Temp Cache</span>
+                  <span>Clear Temp Cache</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={cleaning}
+                  onClick={() =>
+                    handleCleanup({
+                      maxAgeDays: 0,
+                      targets: ['projects_cache'],
+                      excludeProjectId: '',
+                      confirmMsg:
+                        'Warning: This will delete ALL pinned editable projects and autosaves stored in projects_cache.\n\nYour exported .cbz / .pdf files, Series Profiles, models, fonts, and settings remain 100% safe.\n\nContinue?',
+                    })
+                  }
+                  className="studio-btn h-7 px-2.5 text-xs gap-1.5 text-studio-danger border-studio-danger/40"
+                >
+                  {cleaning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                  <span>Clear Projects Cache</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={cleaning}
+                  onClick={() =>
+                    handleCleanup({
+                      maxAgeDays: 0,
+                      targets: ['cache', 'projects_cache'],
+                      excludeProjectId: '',
+                      confirmMsg:
+                        'Warning: This will delete ALL temporary cache files AND all pinned editable projects/autosaves in projects_cache.\n\nExported .cbz / .pdf files, Series Profiles, models, fonts, and settings remain 100% safe.\n\nContinue?',
+                    })
+                  }
+                  className="studio-btn h-7 px-2.5 text-xs gap-1.5 text-studio-danger border-studio-danger/50 bg-studio-danger/10"
+                >
+                  {cleaning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                  <span>Clear All Cache</span>
                 </button>
               </div>
             </div>

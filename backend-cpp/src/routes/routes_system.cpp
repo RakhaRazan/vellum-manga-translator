@@ -1015,10 +1015,10 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
         }
         std::error_code ec;
         if (name == "cache") {
-            return get_image_cache_dir().parent_path();
+            return app_root / L"cache";
         }
         if (name == "projects_cache") {
-            return get_projects_cache_dir();
+            return app_root / L"projects_cache";
         }
         if (name == "models") {
             if (ctx.model_manager) {
@@ -1039,12 +1039,17 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
         auto scan_dir = [](const fs::path& dir) -> json {
             uint64_t total_bytes = 0;
             uint64_t file_count = 0;
+            uint64_t folder_count = 0;
             std::error_code ec;
             if (fs::is_directory(dir, ec) && !ec) {
                 for (const auto& entry : fs::recursive_directory_iterator(
                          dir, fs::directory_options::skip_permission_denied, ec)) {
                     if (ec) break;
                     std::error_code entry_ec;
+                    if (entry.is_directory(entry_ec) && !entry_ec) {
+                        ++folder_count;
+                        continue;
+                    }
                     if (entry.is_regular_file(entry_ec) && !entry_ec) {
                         const uint64_t sz = static_cast<uint64_t>(entry.file_size(entry_ec));
                         if (!entry_ec) {
@@ -1059,6 +1064,7 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
                 {"bytes", total_bytes},
                 {"mb", std::round((static_cast<double>(total_bytes) / (1024.0 * 1024.0)) * 100.0) / 100.0},
                 {"files", file_count},
+                {"folders", folder_count},
             };
         };
         const json cache_s = scan_dir(resolve_storage_dir("cache"));
@@ -1088,10 +1094,14 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
     server.Post("/api/storage/cleanup", [resolve_storage_dir](const httplib::Request& req, httplib::Response& res) {
         int max_age_days = 7;
         std::vector<std::string> targets = {"cache"};
+        std::string exclude_project_id;
         const json body = json::parse(req.body, nullptr, false);
         if (!body.is_discarded() && body.is_object()) {
             if (body.contains("max_age_days") && body["max_age_days"].is_number()) {
                 max_age_days = std::max(0, body["max_age_days"].get<int>());
+            }
+            if (body.contains("exclude_project_id") && body["exclude_project_id"].is_string()) {
+                exclude_project_id = util::trim_ascii(body["exclude_project_id"].get<std::string>());
             }
             if (body.contains("targets") && body["targets"].is_array()) {
                 targets.clear();
@@ -1100,72 +1110,166 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
                         const std::string s = util::to_lower_ascii(util::trim_ascii(t.get<std::string>()));
                         // Strictly whitelist ONLY cache and projects_cache
                         if (s == "cache" || s == "projects_cache") {
-                            targets.push_back(s);
+                            if (std::find(targets.begin(), targets.end(), s) == targets.end()) {
+                                targets.push_back(s);
+                            }
                         }
                     }
                 }
             }
         }
 
+        auto sanitize_proj_id = [](const std::string& raw) {
+            std::string out;
+            out.reserve(raw.size());
+            for (unsigned char c : raw) {
+                if (std::isalnum(c) || c == '_' || c == '-') {
+                    out.push_back(static_cast<char>(c));
+                } else {
+                    out.push_back('_');
+                }
+            }
+            return out;
+        };
+        const std::string sanitized_exclude = exclude_project_id.empty() ? std::string() : sanitize_proj_id(exclude_project_id);
+
         const auto now_ft = fs::file_time_type::clock::now();
         const auto cutoff = now_ft - std::chrono::hours(24LL * static_cast<int64_t>(max_age_days));
         uint64_t freed_bytes = 0;
         uint64_t deleted_files = 0;
+        uint64_t deleted_folders = 0;
+
+        auto delete_file_path = [&freed_bytes, &deleted_files](const fs::path& p) {
+            std::error_code rm_ec;
+            const uint64_t sz = static_cast<uint64_t>(fs::file_size(p, rm_ec));
+            const uint64_t safe_sz = rm_ec ? 0ULL : sz;
+            if (fs::remove(p, rm_ec) && !rm_ec) {
+                freed_bytes += safe_sz;
+                ++deleted_files;
+            }
+        };
+
+        auto prune_empty_dirs = [&deleted_folders](std::vector<fs::path>& dirs) {
+            std::sort(dirs.begin(), dirs.end(), [](const fs::path& a, const fs::path& b) {
+                return a.native().size() > b.native().size();
+            });
+            for (const auto& sd : dirs) {
+                std::error_code rm_ec;
+                if (fs::is_empty(sd, rm_ec) && !rm_ec) {
+                    if (fs::remove(sd, rm_ec) && !rm_ec) {
+                        ++deleted_folders;
+                    }
+                }
+            }
+        };
 
         for (const auto& tname : targets) {
             const fs::path dir = resolve_storage_dir(tname);
             std::error_code dir_ec;
             if (!fs::is_directory(dir, dir_ec) || dir_ec) continue;
 
-            std::vector<fs::path> scan_roots;
             if (tname == "cache") {
-                scan_roots = {dir / L"images", dir / L"thumbs", dir / L"exports"};
-            } else {
-                scan_roots = {dir};
-            }
-
-            for (const auto& root : scan_roots) {
-                std::error_code root_ec;
-                if (!fs::is_directory(root, root_ec) || root_ec) continue;
-                std::vector<fs::path> to_delete;
-                std::vector<fs::path> subdirs;
-                for (const auto& entry : fs::recursive_directory_iterator(
-                         root, fs::directory_options::skip_permission_denied, root_ec)) {
-                    if (root_ec) break;
+                const std::vector<fs::path> scan_roots = {dir / L"images", dir / L"thumbs", dir / L"exports"};
+                for (const auto& root : scan_roots) {
+                    std::error_code root_ec;
+                    if (!fs::is_directory(root, root_ec) || root_ec) continue;
+                    std::vector<fs::path> to_delete;
+                    std::vector<fs::path> subdirs;
+                    for (const auto& entry : fs::recursive_directory_iterator(
+                             root, fs::directory_options::skip_permission_denied, root_ec)) {
+                        if (root_ec) break;
+                        std::error_code f_ec;
+                        if (entry.is_directory(f_ec) && !f_ec) {
+                            subdirs.push_back(entry.path());
+                            continue;
+                        }
+                        if (!entry.is_regular_file(f_ec) || f_ec) continue;
+                        const std::string fname = util::path_to_utf8(entry.path().filename());
+                        if (fname == ".gitkeep") continue;
+                        if (max_age_days == 0) {
+                            to_delete.push_back(entry.path());
+                        } else {
+                            const auto mtime = entry.last_write_time(f_ec);
+                            if (!f_ec && mtime <= cutoff) {
+                                to_delete.push_back(entry.path());
+                            }
+                        }
+                    }
+                    for (const auto& p : to_delete) {
+                        delete_file_path(p);
+                    }
+                    prune_empty_dirs(subdirs);
+                }
+            } else if (tname == "projects_cache") {
+                std::vector<fs::path> project_dirs;
+                std::vector<fs::path> loose_files;
+                for (const auto& entry : fs::directory_iterator(
+                         dir, fs::directory_options::skip_permission_denied, dir_ec)) {
+                    if (dir_ec) break;
                     std::error_code f_ec;
                     if (entry.is_directory(f_ec) && !f_ec) {
-                        subdirs.push_back(entry.path());
-                        continue;
-                    }
-                    if (!entry.is_regular_file(f_ec) || f_ec) continue;
-                    const std::string fname = util::path_to_utf8(entry.path().filename());
-                    if (fname == ".gitkeep") continue;
-                    if (max_age_days == 0) {
-                        to_delete.push_back(entry.path());
-                    } else {
-                        const auto mtime = entry.last_write_time(f_ec);
-                        if (!f_ec && mtime <= cutoff) {
-                            to_delete.push_back(entry.path());
+                        const std::string folder_name = util::path_to_utf8(entry.path().filename());
+                        if (!exclude_project_id.empty() &&
+                            (folder_name == exclude_project_id ||
+                             (!sanitized_exclude.empty() && folder_name == sanitized_exclude))) {
+                            continue;
+                        }
+                        project_dirs.push_back(entry.path());
+                    } else if (entry.is_regular_file(f_ec) && !f_ec) {
+                        const std::string fname = util::path_to_utf8(entry.path().filename());
+                        if (fname == ".gitkeep") continue;
+                        if (max_age_days == 0) {
+                            loose_files.push_back(entry.path());
+                        } else {
+                            const auto mtime = entry.last_write_time(f_ec);
+                            if (!f_ec && mtime <= cutoff) {
+                                loose_files.push_back(entry.path());
+                            }
                         }
                     }
                 }
-                for (const auto& p : to_delete) {
-                    std::error_code rm_ec;
-                    const uint64_t sz = static_cast<uint64_t>(fs::file_size(p, rm_ec));
-                    const uint64_t safe_sz = rm_ec ? 0ULL : sz;
-                    if (fs::remove(p, rm_ec) && !rm_ec) {
-                        freed_bytes += safe_sz;
-                        ++deleted_files;
-                    }
+                for (const auto& p : loose_files) {
+                    delete_file_path(p);
                 }
-                std::sort(subdirs.begin(), subdirs.end(), [](const fs::path& a, const fs::path& b) {
-                    return a.native().size() > b.native().size();
-                });
-                for (const auto& sd : subdirs) {
-                    std::error_code rm_ec;
-                    if (fs::is_empty(sd, rm_ec) && !rm_ec) {
-                        fs::remove(sd, rm_ec);
+
+                for (const auto& pdir : project_dirs) {
+                    std::error_code p_ec;
+                    std::vector<fs::path> all_files;
+                    std::vector<fs::path> stale_files;
+                    std::vector<fs::path> nested_dirs;
+                    bool has_any_file = false;
+                    fs::file_time_type newest_mtime = fs::file_time_type::min();
+
+                    for (const auto& entry : fs::recursive_directory_iterator(
+                             pdir, fs::directory_options::skip_permission_denied, p_ec)) {
+                        if (p_ec) break;
+                        std::error_code f_ec;
+                        if (entry.is_directory(f_ec) && !f_ec) {
+                            nested_dirs.push_back(entry.path());
+                            continue;
+                        }
+                        if (!entry.is_regular_file(f_ec) || f_ec) continue;
+                        all_files.push_back(entry.path());
+                        const auto mtime = entry.last_write_time(f_ec);
+                        if (!f_ec) {
+                            if (!has_any_file || mtime > newest_mtime) {
+                                newest_mtime = mtime;
+                            }
+                            if (mtime <= cutoff) {
+                                stale_files.push_back(entry.path());
+                            }
+                        }
+                        has_any_file = true;
                     }
+
+                    const bool wipe_whole_project =
+                        (max_age_days == 0) || !has_any_file || (newest_mtime <= cutoff);
+                    const auto& files_to_remove = wipe_whole_project ? all_files : stale_files;
+                    for (const auto& p : files_to_remove) {
+                        delete_file_path(p);
+                    }
+                    nested_dirs.push_back(pdir);
+                    prune_empty_dirs(nested_dirs);
                 }
             }
         }
@@ -1173,8 +1277,9 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
         send_json(res, {
             {"ok", true},
             {"max_age_days", max_age_days},
-            {"freed_bytes", freed_bytes},
             {"deleted_files", deleted_files},
+            {"deleted_folders", deleted_folders},
+            {"freed_bytes", freed_bytes},
         });
     });
 

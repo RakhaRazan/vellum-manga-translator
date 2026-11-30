@@ -47,7 +47,7 @@ export default function TelemetryPopover({
     fetchTelemetry();
     const timer = window.setInterval(() => {
       fetchTelemetry();
-    }, 2000);
+    }, 1500);
     return () => window.clearInterval(timer);
   }, [isOpen, fetchTelemetry]);
 
