@@ -4,7 +4,7 @@
 
 ---
 
-### Downloads (Windows 10/11 x64 — Portable)
+### Downloads (Windows 10/11 x64 - Portable)
 
 | Package | Recommended For | Notes |
 | :--- | :--- | :--- |
@@ -17,7 +17,7 @@
 
 ### What's New in v3.1.0
 
-#### Irregular Balloon Detection (`0%–100%` Hybrid Slider)
+#### Irregular Balloon Detection (`0%-100%` Hybrid Slider)
 - **5-Stop `Irregular Balloon Detection` Control (`Settings → Pipeline`):** Tune detection sensitivity smoothly from `0% Off` to `100% Maximum` (default `50% Balanced`).
 - **Active Hybrid Fusion (`YOLO11m-Seg` + `ComicTextDetector`):** Rescues sunbursts, spiky shout bubbles, dashed whispers, panel-edge (*cut-to-frame*) balloons, narrow vertical narration strips, and solid black inverted bubbles with zero extra VRAM.
 - **Multi-Lobe Splitting & Pixel-Accurate Erasure:** Splits conjoined figure-8 bubbles into independent text rooms via waist-cutting/watershed, uses 3D RGB contrast masking to cleanly erase white-outlined text on dark/colored backgrounds without halo ghosting, and prevents right-edge character clipping on curved bubbles.
@@ -41,7 +41,7 @@
 
 ## Key Capabilities (v3.1.0)
 
-### 1. Hybrid Irregular Balloon Detection (`0%–100%` 5-Stop Slider)
+### 1. Hybrid Irregular Balloon Detection (`0%-100%` 5-Stop Slider)
 - **Dual-Model Fusion (`YOLO11m-Seg` + `ComicTextDetector`):** Active hybrid fusion on every page in `Balanced` / `High Precision` modes with `SAHI+WBF` adaptive tiling for tall webtoon strips, interior mask-inscribed `safe_bbox`, IoA panel association, SFX suppression, and cycle-safe DAG topological reading order (`RTL` for Japanese, `LTR` for Korean/Chinese).
 - **Irregular & Extreme-Balloon Rescue:** Bidirectional contrast detection (dark inverted bubbles, radial sunbursts, spiky shouts, dashed whispers, panel-edge balloons), multi-lobe waist-cutting/watershed splitting, and **3D RGB pixel-accurate text-stroke erasure** (`buildTextStrokeInpaintMask`) that separates container `bubble_mask` (typesetting) from the eroded interior text-stroke mask (inpainting) to keep bubble borders crisp.
 
