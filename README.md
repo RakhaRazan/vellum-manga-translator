@@ -1,24 +1,41 @@
-# Vellum v3.1.0
+## Vellum v3.1.0
 
-A 100% portable, local-first desktop studio for translating, cleaning, and typesetting Japanese (`ja`), Korean (`ko`), and Chinese (`zh`) comics on Windows.
-
-Built with a pure modern **C++17** backend (**ONNX Runtime C++ API** + **Microsoft Edge WebView2**) and a **React 19 + Konva + Zustand** canvas editor, `Vellum.exe` runs completely standalone with **zero Python runtime dependency** (no Python, PyTorch, CUDA toolkit, or Electron installation required).
+**Vellum v3.1.0** upgrades complex balloon detection and text erasure, introduces 1-click comic workflow presets, adds non-destructive Pause/Resume batch control, and streamlines the C++/React codebase following a full system audit.
 
 ---
 
-## Download (Dual-Core Portable Releases)
+### Downloads (Windows 10/11 x64 — Portable)
 
-Download the latest portable archive from [Releases] (https://github.com/HoldMyAss/vellum-manga-translator/releases), extract anywhere, and double-click `Vellum.exe`:
+| Package | Recommended For | Notes |
+| :--- | :--- | :--- |
+| **`Vellum-v3.1.0-Windows-x64-Universal.zip`** | AMD, Intel, older NVIDIA GTX, or CPU-only PCs | Lightweight DirectML + CPU runtime. Zero CUDA toolkit required. |
+| **`Vellum-v3.1.0-Windows-x64-CUDA.zip`** | NVIDIA RTX GPUs (RTX 20/30/40/50 series) | Self-contained CUDA runtime for maximum detection, OCR, and inpainting speed (with automatic CPU fallback). |
 
-| Variant | Archive | Backends Included | Best For |
-| :--- | :--- | :--- | :--- |
-| **Universal Dual-Core** (Recommended) | `Vellum-v3.1.0-Windows-x64-Universal.zip` | **CUDA 12.9 + DirectML + CPU** | All Windows x64 PCs — automatically launches `Vellum_Core.exe` (CUDA) on NVIDIA RTX GPUs or `Vellum_Core_DML.exe` (DirectML) on AMD Radeon, Intel Arc/iGPU, GTX, or CPU-only desktops, with 1-click backend switching in Settings. |
-| **CUDA Edition** | `Vellum-v3.1.0-Windows-x64-CUDA.zip` | **CUDA 12.9 + CPU** | Dedicated NVIDIA RTX systems looking for a smaller single-core footprint. |
+> Extract the `.zip` anywhere and launch **`Vellum.exe`**. Existing `settings.json`, `models/`, `fonts/`, and `series_profiles/` folders are preserved when upgrading.
 
-- **Requirements:** Windows 10/11 (x64) with Microsoft Edge WebView2 Runtime (pre-installed on Windows 11).
-- **100% Portable Relative Paths:** All runtime data resolves strictly relative to `Vellum.exe` (`./models/`, `./fonts/`, `./cache/`, `./projects_cache/`, and `./settings.json`) zero `%LOCALAPPDATA%` or Registry clutter.
-- **Dynamic VRAM Management:** Configures ONNX Runtime CUDA with `kSameAsRequested` allocation (`arena_extend_strategy = 1`) and live DXGI 1.4 VRAM monitoring so vision models coexist cleanly with local LLMs on 8 GB GPUs.
-- On first launch, Vellum checks `./models/` and lets you download ONNX models directly from **Settings → Pipeline**.
+---
+
+### What's New in v3.1.0
+
+#### Irregular Balloon Detection (`0%–100%` Hybrid Slider)
+- **5-Stop `Irregular Balloon Detection` Control (`Settings → Pipeline`):** Tune detection sensitivity smoothly from `0% Off` to `100% Maximum` (default `50% Balanced`).
+- **Active Hybrid Fusion (`YOLO11m-Seg` + `ComicTextDetector`):** Rescues sunbursts, spiky shout bubbles, dashed whispers, panel-edge (*cut-to-frame*) balloons, narrow vertical narration strips, and solid black inverted bubbles with zero extra VRAM.
+- **Multi-Lobe Splitting & Pixel-Accurate Erasure:** Splits conjoined figure-8 bubbles into independent text rooms via waist-cutting/watershed, uses 3D RGB contrast masking to cleanly erase white-outlined text on dark/colored backgrounds without halo ghosting, and prevents right-edge character clipping on curved bubbles.
+
+#### 7 One-Click Comic Presets (`Settings → 02 Presets`)
+- Added a dedicated **Presets** tab between **Appearance** and **Pipeline** with 7 curated profiles:
+  - **Manga:** `Manga · JP`, `Manga · KR`, `Manga · CN`
+  - **Manhwa:** `Manhwa · KR`, `Manhwa · CN`
+  - **Manhua:** `Manhua · CN`, `Manhua · KR`
+- Applies optimal Pipeline, OCR, Inpainting, Translation, and Typesetting defaults in one click while strictly preserving your active LLM Provider, API keys, selected model, target language, and glossaries.
+
+#### Non-Destructive Batch Pause & Resume
+- Added **Pause / Resume** controls beside active **Running / Stop** controls across the top control bar, **Batch Series Queue** modal, and minimized floating pill—allowing active stages to finish cleanly, holding the queue without data loss, and updating the Windows Taskbar progress state.
+
+#### System Audit Cleanup & Studio Polish
+- **Wired & Fixed Controls:** Connected `auto_mask_furigana_ocr` end-to-end across settings and OCR routes, fixed a silent post-batch `ReferenceError`, deduplicated queue autosave writes, and unified LLM telemetry polling into a single flicker-free timer.
+- **Leaner Pipeline:** Pruned unused and low-ROI legacy heuristics (unused SSIM/colorfulness dead functions, Perona-Malik crop blur, Criminisi/periodic CPU fallback tiers, and noisy Mahalanobis false-alarm QC) and added explicit loop bounds in C++ geometry/OCR loops.
+- **Cleaner UI & Metadata:** Simplified source language selectors to pure language names (`Japanese`, `Korean`, `Chinese`), simplified accent color labels (`Orange`, `Green`, `Red`, `Blue`), and completed Windows binary metadata cleanup to **Vellum**.
 
 ---
 
