@@ -1135,7 +1135,7 @@ export default function MenuBar({
                     Vellum
                   </div>
                   <div className="text-[11px] font-mono text-studio-text-muted">
-                    Vellum v3.0.0 — Native C++17 + ONNX Runtime · Zero Python
+                    Vellum v3.1.0 — Native C++17 + ONNX Runtime · Zero Python
                   </div>
                 </div>
               </div>

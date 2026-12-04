@@ -5037,7 +5037,7 @@ PageTranslationResult ComicTranslator::translate_blocks(
         }
     }
 
-    // #13: Translation Auto-QC via 3-feature Mahalanobis Distance + LLM Refusal Guard
+    // LLM Refusal Guard
     {
         std::vector<math_nlp::TranslationQcPair> qc_items;
         qc_items.reserve(non_empty_blocks.size());
@@ -5046,7 +5046,7 @@ PageTranslationResult ComicTranslator::translate_blocks(
             const std::string trans = (it != translation_map.end()) ? it->second : b.source_text;
             qc_items.push_back({b.id, b.source_text, trans});
         }
-        result.anomaly_block_ids = math_nlp::detectTranslationAnomaliesMahalanobis(qc_items, 3.2f);
+        result.anomaly_block_ids.clear();
 
         static const std::array<const char*, 7> kRefusalPhrases = {
             "i'm sorry",

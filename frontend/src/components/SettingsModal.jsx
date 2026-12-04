@@ -11,6 +11,7 @@ import {
 import { TABS, formatExecutionProvider, normalizeExecMode } from './settings/SettingsPrimitives.jsx';
 import { useSettingsController } from './settings/useSettingsController.js';
 import AppearanceTab from './settings/AppearanceTab.jsx';
+import PresetsTab from './settings/PresetsTab.jsx';
 import PipelineTab from './settings/PipelineTab.jsx';
 import ProvidersTab from './settings/ProvidersTab.jsx';
 import TranslationTab from './settings/TranslationTab.jsx';
@@ -177,6 +178,7 @@ export default function SettingsModal({ isOpen, onClose, onSaved, onApplyTypeset
              * TAB 1 - APPEARANCE
              * ============================================================== */}
             {activeTab === 'appearance' && <AppearanceTab ctx={ctx} />}
+            {activeTab === 'presets' && <PresetsTab ctx={ctx} />}
             {activeTab === 'pipeline' && <PipelineTab ctx={ctx} />}
             {activeTab === 'providers' && <ProvidersTab ctx={ctx} />}
             {activeTab === 'translation' && <TranslationTab ctx={ctx} />}

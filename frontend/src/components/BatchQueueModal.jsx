@@ -11,6 +11,7 @@ import {
   Loader2,
   Maximize2,
   Minus,
+  Pause,
   Pencil,
   Play,
   Square,
@@ -58,6 +59,8 @@ export default function BatchQueueModal({
   setShareSeriesContinuity,
   activeProjectId,
   isQueueRunning,
+  isPaused = false,
+  onTogglePause,
   onStartQueue,
   onStopQueue,
   onEditItem,
@@ -352,7 +355,11 @@ export default function BatchQueueModal({
           className="fixed bottom-10 right-4 z-40 pointer-events-auto flex items-center gap-2.5 px-3 py-2 bg-studio-panel border border-studio-accent/60 shadow-xl rounded-xl cursor-pointer hover:border-studio-accent transition-colors max-w-[360px]"
         >
           {isQueueRunning ? (
-            <span className="h-2.5 w-2.5 rounded-full bg-studio-accent animate-pulse shrink-0" />
+            <span
+              className={`h-2.5 w-2.5 rounded-full shrink-0 ${
+                isPaused ? 'bg-studio-accent' : 'bg-studio-accent animate-pulse'
+              }`}
+            />
           ) : (
             <CheckCircle2 className="h-3.5 w-3.5 text-studio-success shrink-0" />
           )}
@@ -363,7 +370,12 @@ export default function BatchQueueModal({
               <span className="font-mono text-studio-accent tabular-nums shrink-0">
                 {processedCount}/{targetTotalCount}
               </span>
-              {activeQueueItem?.progressText && isQueueRunning && (
+              {isQueueRunning && isPaused && (
+                <span className="rounded-studio-sm bg-studio-accent/20 text-studio-accent border border-studio-accent/40 px-1 py-0.2 font-mono text-[9px] uppercase shrink-0">
+                  Paused
+                </span>
+              )}
+              {activeQueueItem?.progressText && isQueueRunning && !isPaused && (
                 <span className="font-mono text-[10px] text-studio-text-muted truncate">
                   ({activeQueueItem.progressText})
                 </span>
@@ -387,6 +399,28 @@ export default function BatchQueueModal({
           >
             <Maximize2 className="h-3.5 w-3.5" />
           </button>
+          {isQueueRunning && onTogglePause && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onTogglePause();
+              }}
+              title={isPaused ? 'Resume batch queue' : 'Pause batch queue'}
+              aria-label={isPaused ? 'Resume Batch Queue' : 'Pause Batch Queue'}
+              className={`p-1 rounded-studio-sm cursor-pointer shrink-0 transition-colors ${
+                isPaused
+                  ? 'bg-studio-accent text-studio-accent-fg hover:opacity-90'
+                  : 'border border-studio-border bg-studio-surface text-studio-text hover:bg-studio-hover'
+              }`}
+            >
+              {isPaused ? (
+                <Play className="h-3 w-3 fill-current" />
+              ) : (
+                <Pause className="h-3 w-3" />
+              )}
+            </button>
+          )}
           {isQueueRunning && (
             <button
               type="button"
@@ -811,14 +845,40 @@ export default function BatchQueueModal({
 
           <div className="flex items-center gap-2">
             {isQueueRunning ? (
-              <button
-                type="button"
-                onClick={onStopQueue}
-                className="h-7 px-3 rounded-studio-sm bg-red-600 hover:bg-red-500 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <Square className="h-3 w-3 fill-current" />
-                <span>Stop Queue</span>
-              </button>
+              <>
+                {onTogglePause && (
+                  <button
+                    type="button"
+                    data-testid="batch-queue-pause-btn"
+                    onClick={onTogglePause}
+                    className={`h-7 px-3 rounded-studio-sm text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      isPaused
+                        ? 'bg-studio-accent text-studio-accent-fg hover:opacity-90'
+                        : 'border border-studio-border bg-studio-surface text-studio-text hover:bg-studio-hover'
+                    }`}
+                  >
+                    {isPaused ? (
+                      <>
+                        <Play className="h-3 w-3 fill-current" />
+                        <span>Resume</span>
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="h-3 w-3" />
+                        <span>Pause</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onStopQueue}
+                  className="h-7 px-3 rounded-studio-sm bg-red-600 hover:bg-red-500 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                  <span>Stop Queue</span>
+                </button>
+              </>
             ) : (
               <>
                 <button

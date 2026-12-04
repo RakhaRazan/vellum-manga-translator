@@ -839,6 +839,7 @@ export const DEFAULT_PIPELINE_CONFIG = {
   borderlessThreshold: null,
   enableAdaptiveTiling: true,
   sfxSuppressIou: 0.60,
+  extremeBalloonSensitivity: 50,
   ocrModel: 'auto',
   inpaintingModel: 'lama-manga',
   inpaintApiUrl: 'http://127.0.0.1:8188',
@@ -853,7 +854,6 @@ export const DEFAULT_PIPELINE_CONFIG = {
   autoUnloadVram: true,
   batchScheduleMode: 'auto', // 'auto' | 'pipelined' | 'stage-first'
   refineMask: true,
-  autoProcessOnImport: false,
   enable3TierInpaint: true,
   enableToneMatch: true,
   enableCvStyleDetect: true,
@@ -861,7 +861,6 @@ export const DEFAULT_PIPELINE_CONFIG = {
   autoDeskewScans: false,
   autoMaskFuriganaOcr: true,
   skipBlankPages: true,
-  smartSsimExport: true,
 };
 
 function computeBoxIntersectionArea(a, b) {
@@ -1605,7 +1604,6 @@ const initialPipelineConfig = {
   ...DEFAULT_PIPELINE_CONFIG,
   ...storedPipelineConfig,
   apiBaseUrl: DEFAULT_API_BASE_URL,
-  autoProcessOnImport: false,
   enabledStages: {
     ...DEFAULT_ENABLED_STAGES,
     ...(storedSettingsSnapshot?.pipelineConfig?.enabledStages || {}),
@@ -3609,6 +3607,10 @@ export const useEditorStore = create((set, get) => ({
           backendSettings.sfx_suppress_iou !== undefined
             ? Number(backendSettings.sfx_suppress_iou)
             : state.pipelineConfig.sfxSuppressIou,
+        extremeBalloonSensitivity:
+          backendSettings.extreme_balloon_sensitivity !== undefined
+            ? Math.max(0, Math.min(100, Math.round(Number(backendSettings.extreme_balloon_sensitivity) / 25) * 25))
+            : (state.pipelineConfig.extremeBalloonSensitivity ?? 50),
         ocrModel:
           backendSettings.ocr_model ?? state.pipelineConfig.ocrModel,
         inpaintingModel:
@@ -3674,10 +3676,6 @@ export const useEditorStore = create((set, get) => ({
           backendSettings.skip_blank_pages !== undefined
             ? Boolean(backendSettings.skip_blank_pages)
             : state.pipelineConfig.skipBlankPages ?? true,
-        smartSsimExport:
-          backendSettings.smart_ssim_export !== undefined
-            ? Boolean(backendSettings.smart_ssim_export)
-            : state.pipelineConfig.smartSsimExport ?? true,
       };
 
       const nextPresets =
@@ -3756,6 +3754,7 @@ export const useEditorStore = create((set, get) => ({
       borderless_threshold: normalizeOptionalThreshold(p.borderlessThreshold),
       enable_adaptive_tiling: Boolean(p.enableAdaptiveTiling ?? true),
       sfx_suppress_iou: Number(p.sfxSuppressIou ?? 0.60),
+      extreme_balloon_sensitivity: Math.max(0, Math.min(100, Math.round(Number(p.extremeBalloonSensitivity ?? 50) / 25) * 25)),
       ocr_model: p.ocrModel || 'auto',
       inpainting_model: p.inpaintingModel || 'lama-manga',
       inpaint_api_url: p.inpaintApiUrl || 'http://127.0.0.1:8188',
@@ -3777,7 +3776,6 @@ export const useEditorStore = create((set, get) => ({
       auto_deskew_scans: Boolean(p.autoDeskewScans ?? false),
       auto_mask_furigana_ocr: Boolean(p.autoMaskFuriganaOcr ?? true),
       skip_blank_pages: Boolean(p.skipBlankPages ?? true),
-      smart_ssim_export: Boolean(p.smartSsimExport ?? true),
       font_family: t.fontFamily || formatFontFamilyChain(t.fontFallbackChain),
       font_fallback_chain: [...(t.fontFallbackChain || DEFAULT_FONT_FALLBACK_CHAIN)],
       auto_fit_font_size: Boolean(t.autoFitFontSize),

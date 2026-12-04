@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { applySeriesProfileToStore } from '../components/SeriesProfilePicker.jsx';
 import useEditorStore, {
   mergeRedetectedBlocks,
@@ -57,6 +57,76 @@ export function useBatchProcessor({
   viewLayers,
   wakePipelineWaitersRef,
 }) {
+  const [isPaused, setIsPaused] = useState(false);
+  const batchPausedRef = useRef(false);
+  const resumeResolversRef = useRef([]);
+
+  const flushResumeWaiters = useCallback(() => {
+    if (resumeResolversRef.current.length === 0) return;
+    const resolvers = resumeResolversRef.current.splice(0);
+    for (const resolve of resolvers) {
+      try {
+        resolve();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  const waitWhilePaused = useCallback(
+    (signal) => {
+      if (
+        !batchPausedRef.current ||
+        batchCancelRef.current ||
+        queueCancelRef.current ||
+        signal?.aborted
+      ) {
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          if (signal) {
+            signal.removeEventListener('abort', onAbort);
+          }
+          resolve();
+        };
+        const onAbort = () => done();
+        if (signal) {
+          if (signal.aborted) {
+            done();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        resumeResolversRef.current.push(done);
+      });
+    },
+    [batchCancelRef, queueCancelRef]
+  );
+
+  const handleTogglePauseBatch = useCallback(() => {
+    if (!batchPausedRef.current) {
+      batchPausedRef.current = true;
+      setIsPaused(true);
+      fetch(`${apiBaseUrl}/api/system/taskbar-progress`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ state: 'paused' }),
+      }).catch(() => {});
+    } else {
+      batchPausedRef.current = false;
+      setIsPaused(false);
+      flushResumeWaiters();
+      fetch(`${apiBaseUrl}/api/system/taskbar-progress`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ state: 'normal' }),
+      }).catch(() => {});
+    }
+  }, [apiBaseUrl, flushResumeWaiters]);
   // Process a full page in one call via POST /api/process-page
   const processSinglePage = useCallback(
     async (pageItem, overrideSourceLang, overrideTargetLang, batchOpts = null) => {
@@ -437,6 +507,7 @@ export function useBatchProcessor({
                   id: b.id,
                   bbox: b.bbox,
                   safe_bbox: b.safe_bbox || undefined,
+                  room_polygon: b.room_polygon || undefined,
                   class_name: b.class_name || b.bubble_class || undefined,
                 }))
               )
@@ -790,6 +861,7 @@ export function useBatchProcessor({
             }
 
             for (let chunkStart = 0; chunkStart < totalPages; chunkStart += CHUNK_SIZE) {
+              await waitWhilePaused(signal);
               if (batchCancelRef.current || signal.aborted) {
                 aborted = true;
                 break;
@@ -798,12 +870,14 @@ export function useBatchProcessor({
               const chunkFailed = new Set();
 
               for (let sIdx = 0; sIdx < orderedStages.length; sIdx += 1) {
+                await waitWhilePaused(signal);
                 if (batchCancelRef.current || signal.aborted) {
                   aborted = true;
                   break;
                 }
                 const stage = orderedStages[sIdx];
                 for (let cIdx = 0; cIdx < chunkIds.length; cIdx += 1) {
+                  await waitWhilePaused(signal);
                   if (batchCancelRef.current || signal.aborted) {
                     aborted = true;
                     break;
@@ -912,9 +986,11 @@ export function useBatchProcessor({
             const producer = (async () => {
               try {
                 for (let pageIdx = 0; pageIdx < totalPages; pageIdx += 1) {
+                  await waitWhilePaused(signal);
                   while (readyQueue.length >= getAdaptiveAhead() && !signal.aborted && !batchCancelRef.current) {
                     await waitSignal();
                   }
+                  await waitWhilePaused(signal);
                   if (batchCancelRef.current || signal.aborted) break;
 
                   await maybeProbeHardwareAimd(pageIdx);
@@ -923,6 +999,7 @@ export function useBatchProcessor({
                   let ok = true;
                   let zeroBubbles = false;
                   for (let sIdx = 0; sIdx < visionStages.length; sIdx += 1) {
+                    await waitWhilePaused(signal);
                     if (batchCancelRef.current || signal.aborted) {
                       ok = false;
                       break;
@@ -997,6 +1074,7 @@ export function useBatchProcessor({
                   continue;
                 }
 
+                await waitWhilePaused(signal);
                 if (batchCancelRef.current || signal.aborted) break;
 
                 setPipelineProgress({
@@ -1045,6 +1123,7 @@ export function useBatchProcessor({
           } else {
             // Sequential fallback for single-stage/vision-only pipelined batches
             for (let pageIdx = 0; pageIdx < targetPageIds.length; pageIdx += 1) {
+              await waitWhilePaused(signal);
               if (batchCancelRef.current || signal.aborted) {
                 aborted = true;
                 break;
@@ -1053,6 +1132,7 @@ export function useBatchProcessor({
               const isLastPage = pageIdx === targetPageIds.length - 1;
               let pageFailed = false;
               for (let stageIdx = 0; stageIdx < stagesToRun.length; stageIdx += 1) {
+                await waitWhilePaused(signal);
                 if (batchCancelRef.current || signal.aborted) {
                   aborted = true;
                   break;
@@ -1099,6 +1179,7 @@ export function useBatchProcessor({
           }
         } else {
           for (let pageIdx = 0; pageIdx < targetPageIds.length; pageIdx += 1) {
+            await waitWhilePaused(signal);
             if (signal.aborted) {
               aborted = true;
               break;
@@ -1138,6 +1219,7 @@ export function useBatchProcessor({
             } else {
               let pageFailed = false;
               for (let stageIdx = 0; stageIdx < stagesToRun.length; stageIdx += 1) {
+                await waitWhilePaused(signal);
                 if (signal.aborted) {
                   aborted = true;
                   break;
@@ -1217,18 +1299,17 @@ export function useBatchProcessor({
                   }.`,
                 }
           );
-          if (data?.refusal_detected && !batchOpts?.isBatch) {
-            setStatusBanner({
-              type: 'error',
-              message: 'LLM refusal detected on 1+ bubbles — check Issues badge and retry with a different prompt/model.',
-            });
-          }
         }
       } catch {
         // Error banner already reported by stage handler
       } finally {
         wakePipelineWaitersRef.current = null;
         batchCancelRef.current = false;
+        if (!activeQueueItemIdRef.current) {
+          batchPausedRef.current = false;
+          setIsPaused(false);
+          flushResumeWaiters();
+        }
         if (batchAbortControllerRef.current === controller) {
           batchAbortControllerRef.current = null;
         }
@@ -1263,10 +1344,14 @@ export function useBatchProcessor({
   const handleCancelBatch = useCallback(() => {
     queueCancelRef.current = true;
     batchCancelRef.current = true;
+    // CRITICAL STOP-WHILE-PAUSED GUARD: wake all paused waiters before aborting
+    batchPausedRef.current = false;
+    setIsPaused(false);
+    flushResumeWaiters();
     setIsStopping(true);
     batchAbortControllerRef.current?.abort();
     wakePipelineWaitersRef.current?.();
-  }, []);
+  }, [flushResumeWaiters]);
 
   const handleStopBatchQueue = useCallback(() => {
     queueCancelRef.current = true;
@@ -1567,6 +1652,7 @@ export function useBatchProcessor({
       let exportedCount = 0;
       try {
         for (let i = 0; i < selectedItems.length; i += 1) {
+          await waitWhilePaused(null);
           if (queueCancelRef.current) break;
           const item = selectedItems[i];
           const itemPid =
@@ -1638,6 +1724,9 @@ export function useBatchProcessor({
           }
         }
       } finally {
+        batchPausedRef.current = false;
+        setIsPaused(false);
+        flushResumeWaiters();
         setIsQueueRunning(false);
         setStatusBanner({
           type: queueCancelRef.current ? 'warning' : 'success',
@@ -1746,6 +1835,7 @@ export function useBatchProcessor({
 
       try {
         for (let qIdx = 0; qIdx < snapshotItems.length; qIdx += 1) {
+          await waitWhilePaused(null);
           if (queueCancelRef.current) break;
           const item = snapshotItems[qIdx];
           if (
@@ -1947,6 +2037,9 @@ export function useBatchProcessor({
       } finally {
         activeQueueItemIdRef.current = null;
         activeQueueItemMetaRef.current = null;
+        batchPausedRef.current = false;
+        setIsPaused(false);
+        flushResumeWaiters();
         setIsQueueRunning(false);
         fetch(`${apiBaseUrl}/api/system/keep-awake`, {
           method: 'POST',
@@ -1989,6 +2082,8 @@ export function useBatchProcessor({
 
 
   return {
+    isPaused,
+    handleTogglePauseBatch,
     processSinglePage,
     runSingleStageOnPage,
     runStagesForPages,

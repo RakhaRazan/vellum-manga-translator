@@ -1747,6 +1747,8 @@ InpaintResult LamaInpainter::inpaint_rgb(
                 const uint8_t med_b = hist_median(b_hist);
 
                 double dev_sum = 0.0;
+                double luma_sum = 0.0;
+                double luma_sq_sum = 0.0;
                 int max_dev = 0;
                 for (const auto& s : samples) {
                     const int d = std::max({
@@ -1756,10 +1758,18 @@ InpaintResult LamaInpainter::inpaint_rgb(
                     });
                     dev_sum += static_cast<double>(d);
                     if (d > max_dev) max_dev = d;
+                    const double lum = static_cast<double>(rgb_to_luma(s.r, s.g, s.b));
+                    luma_sum += lum;
+                    luma_sq_sum += lum * lum;
                 }
                 const double mean_dev = dev_sum / static_cast<double>(samples.size());
+                const double mean_luma = luma_sum / static_cast<double>(samples.size());
+                const double ring_stddev = std::sqrt(
+                    std::max(0.0, (luma_sq_sum / static_cast<double>(samples.size())) - mean_luma * mean_luma));
+                const uint8_t med_luma = rgb_to_luma(med_r, med_g, med_b);
+                const bool is_clean_dark_box = (med_luma < 120 && ring_stddev < 18.0);
 
-                if (mean_dev <= kMaxMeanDev && static_cast<double>(max_dev) < kMaxOutlierDev) {
+                if ((mean_dev <= kMaxMeanDev && static_cast<double>(max_dev) < kMaxOutlierDev) || is_clean_dark_box) {
                     for (int gy = by1; gy < by2; ++gy) {
                         uint8_t* mrow = working_mask.data() + static_cast<size_t>(gy) * static_cast<size_t>(width);
                         uint8_t* crow = canvas.data() + static_cast<size_t>(gy) * static_cast<size_t>(width) * 3ULL;
@@ -1895,38 +1905,6 @@ InpaintResult LamaInpainter::inpaint_rgb(
                         continue;
                     }
                 }
-            }
-
-            // #4A: Tier 2.5 CPU Periodic Screentone Synthesis (2D Autocorrelation Lattice)
-            // Phase-locked halftone/hatching fill keeps GPU sessions idle when periodic.
-            if (math_inpaint::synthesizePeriodicScreentone(
-                    canvas.data(), working_mask.data(), all_blocks_mask.data(),
-                    width, height, bx1, by1, bx2, by2)) {
-                for (int gy = by1; gy < by2; ++gy) {
-                    uint8_t* wmrow = working_mask.data() + static_cast<size_t>(gy) * static_cast<size_t>(width);
-                    for (int gx = bx1; gx < bx2; ++gx) {
-                        wmrow[gx] = 0;
-                    }
-                }
-                ++tier2_blocks;
-                continue;
-            }
-
-            // #12: Criminisi Isophote-Driven Exemplar + PatchMatch for small structured
-            // non-periodic holes (speedlines/hatching <= 4096 px^2, or CPU-only fallback).
-            if (math_inpaint::inpaintCriminisiPatchMatch(
-                    canvas.data(), working_mask.data(), all_blocks_mask.data(),
-                    width, height, bx1, by1, bx2, by2,
-                    /*patch_radius=*/3, /*max_hole_area=*/4096,
-                    /*require_high_coherence=*/!options.force_cpu)) {
-                for (int gy = by1; gy < by2; ++gy) {
-                    uint8_t* wmrow = working_mask.data() + static_cast<size_t>(gy) * static_cast<size_t>(width);
-                    for (int gx = bx1; gx < bx2; ++gx) {
-                        wmrow[gx] = 0;
-                    }
-                }
-                ++tier2_blocks;
-                continue;
             }
 
             // Tier 3: Textured/screentone block requires neural inpainting
@@ -2123,8 +2101,9 @@ InpaintResult LamaInpainter::inpaint_rgb(
         }
 
         // 1. If FLUX.2 Klein or RORem Mixed is selected, probe local diffusion HTTP adapter
-        if (wants_diffusion) {
-            for (const std::string& raw_ep : {options.inpaint_api_url, std::string("http://127.0.0.1:7860")}) {
+        if (wants_diffusion && !util::trim_ascii(options.inpaint_api_url).empty()) {
+            const std::string& raw_ep = options.inpaint_api_url;
+            {
                 std::string host = "127.0.0.1";
                 int port = 8188;
                 std::string s = util::trim_ascii(raw_ep);

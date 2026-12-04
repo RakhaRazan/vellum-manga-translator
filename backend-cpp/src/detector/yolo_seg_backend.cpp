@@ -31,7 +31,7 @@ constexpr int kYoloInputSize = 1024;
 constexpr int kMaskChannels = 32;
 constexpr float kLetterboxPadVal = 114.0f / 255.0f;
 constexpr float kMaskThreshold = 0.50f;
-constexpr float kDualRescueFloor = 0.14f;
+constexpr float kDualRescueFloor = 0.12f;
 constexpr float kHighConfCriticBypass = 0.45f;
 constexpr float kContainmentSuppressThresh = 0.78f;
 
@@ -845,7 +845,16 @@ PageDetectionResult Yolo11SegBackend::detectPage(
                             static_cast<size_t>(ch)];
         };
 
-        const bool enable_dual_rescue = (config.precision != DetectorPrecision::Fast);
+        // Sensitivity-driven dual-threshold rescue floor:
+        //   0 (Off) / 25 (Low): disabled
+        //   50 (Balanced): 0.15
+        //   75 (High): 0.12
+        //   100 (Max Recall): 0.08
+        const bool enable_dual_rescue = (config.extreme_balloon_sensitivity >= 50);
+        const float dynamic_rescue_floor =
+            (config.extreme_balloon_sensitivity >= 100) ? 0.08f
+            : (config.extreme_balloon_sensitivity >= 75) ? 0.12f
+            : 0.15f;
 
         for (int a = 0; a < num_anchors; ++a) {
             int best_cls = -1;
@@ -860,7 +869,7 @@ PageDetectionResult Yolo11SegBackend::detectPage(
                     (num_classes == kNumClasses) &&
                     (c == static_cast<int>(ClassId::Panel) || c == static_cast<int>(ClassId::SfxIgnore));
                 const float floor_thresh = (enable_dual_rescue && !is_panel_or_sfx)
-                    ? std::min(thresh, kDualRescueFloor)
+                    ? std::min(thresh, dynamic_rescue_floor)
                     : thresh;
                 if (s >= floor_thresh && s > best_score) {
                     best_score = s;
@@ -1184,6 +1193,297 @@ PageDetectionResult Yolo11SegBackend::detectPage(
         }
     }
 
+    // Dark-Region Invert Rescue Pass (0 MB extra VRAM, extreme_balloon_sensitivity >= 75):
+    // Find dark high-contrast regions (bg_median < 80 containing bright white text strokes)
+    // not yet covered by YOLO11m-Seg, invert the padded crop, and segment to extract crisp
+    // instance masks for inverted black oval and spiky black corner-clipped bubbles.
+    if (!config.is_subpass && config.extreme_balloon_sensitivity >= 75 && width >= 64 && height >= 64) {
+        constexpr int kDs = 4;
+        const int dw = std::max(1, width / kDs);
+        const int dh = std::max(1, height / kDs);
+        const size_t dtotal = static_cast<size_t>(dw) * static_cast<size_t>(dh);
+        std::vector<uint8_t> dark_map(dtotal, 0);
+        for (int dy = 0; dy < dh; ++dy) {
+            const int sy = std::min(height - 1, dy * kDs + kDs / 2);
+            const size_t srow = static_cast<size_t>(sy) * static_cast<size_t>(width) * 3ULL;
+            const size_t drow = static_cast<size_t>(dy) * static_cast<size_t>(dw);
+            for (int dx = 0; dx < dw; ++dx) {
+                const int sx = std::min(width - 1, dx * kDs + kDs / 2);
+                const size_t off = srow + static_cast<size_t>(sx) * 3ULL;
+                if (rgbLuma(active_rgb[off], active_rgb[off + 1], active_rgb[off + 2]) < 80) {
+                    dark_map[drow + static_cast<size_t>(dx)] = 1;
+                }
+            }
+        }
+
+        // Fill tiny bright text holes inside dark regions by 1px closing on downsampled map
+        // so white letters don't split a black bubble into disconnected pieces.
+        std::vector<uint8_t> dark_closed(dtotal, 0);
+        for (int dy = 0; dy < dh; ++dy) {
+            const size_t drow = static_cast<size_t>(dy) * static_cast<size_t>(dw);
+            for (int dx = 0; dx < dw; ++dx) {
+                uint8_t any = 0;
+                for (int ky = -1; ky <= 1 && !any; ++ky) {
+                    const int ny = dy + ky;
+                    if (ny < 0 || ny >= dh) continue;
+                    const size_t nrow = static_cast<size_t>(ny) * static_cast<size_t>(dw);
+                    for (int kx = -1; kx <= 1; ++kx) {
+                        const int nx = dx + kx;
+                        if (nx >= 0 && nx < dw && dark_map[nrow + static_cast<size_t>(nx)]) {
+                            any = 1;
+                            break;
+                        }
+                    }
+                }
+                dark_closed[drow + static_cast<size_t>(dx)] = any;
+            }
+        }
+
+        struct DarkCandidate {
+            BBox box;
+            int area_ds = 0;
+        };
+        std::vector<DarkCandidate> dark_cands;
+        std::vector<uint8_t> dvis(dtotal, 0);
+        std::vector<int> dq;
+        dq.reserve(1024);
+        const double page_area = static_cast<double>(width) * static_cast<double>(height);
+
+        for (int dy = 0; dy < dh; ++dy) {
+            for (int dx = 0; dx < dw; ++dx) {
+                const int start = dy * dw + dx;
+                if (!dark_closed[static_cast<size_t>(start)] || dvis[static_cast<size_t>(start)]) continue;
+                dvis[static_cast<size_t>(start)] = 1;
+                dq.clear();
+                dq.push_back(start);
+                int min_x = dx, max_x = dx, min_y = dy, max_y = dy;
+                size_t head = 0;
+                while (head < dq.size()) {
+                    const int cur = dq[head++];
+                    const int cx = cur % dw;
+                    const int cy = cur / dw;
+                    if (cx < min_x) min_x = cx;
+                    if (cx > max_x) max_x = cx;
+                    if (cy < min_y) min_y = cy;
+                    if (cy > max_y) max_y = cy;
+                    const int nx4[4] = {cx - 1, cx + 1, cx, cx};
+                    const int ny4[4] = {cy, cy, cy - 1, cy + 1};
+                    for (int k = 0; k < 4; ++k) {
+                        if (nx4[k] < 0 || nx4[k] >= dw || ny4[k] < 0 || ny4[k] >= dh) continue;
+                        const int nidx = ny4[k] * dw + nx4[k];
+                        if (dark_closed[static_cast<size_t>(nidx)] && !dvis[static_cast<size_t>(nidx)]) {
+                            dvis[static_cast<size_t>(nidx)] = 1;
+                            dq.push_back(nidx);
+                        }
+                    }
+                }
+                const float fx1 = static_cast<float>(std::max(0, min_x * kDs));
+                const float fy1 = static_cast<float>(std::max(0, min_y * kDs));
+                const float fx2 = static_cast<float>(std::min(width, (max_x + 1) * kDs));
+                const float fy2 = static_cast<float>(std::min(height, (max_y + 1) * kDs));
+                const float fw = fx2 - fx1;
+                const float fh = fy2 - fy1;
+                const double box_area = static_cast<double>(fw) * static_cast<double>(fh);
+                if (fw < 36.0f || fh < 36.0f || box_area < 0.0015 * page_area || box_area > 0.45 * page_area) {
+                    continue;
+                }
+                const BBox dbox{fx1, fy1, fx2, fy2};
+
+                // Skip if already covered by an existing non-SFX detection
+                bool already_covered = false;
+                for (const auto& existing : result.detections) {
+                    if (existing.class_id == ClassId::SfxIgnore) continue;
+                    if (computeIoU(dbox, existing.bbox) >= 0.35f || computeIoA(dbox, existing.bbox) >= 0.55f) {
+                        already_covered = true;
+                        break;
+                    }
+                }
+                if (already_covered) continue;
+
+                // Verify dark fill (bg_median < 80) AND bright white text strokes inside
+                if (!passesInkCritic(active_rgb, width, height, dbox, /*strict_rescue=*/false)) {
+                    continue;
+                }
+                // Explicitly confirm bright text pixels (>= 185) inside the dark interior
+                const int ix1 = std::clamp(static_cast<int>(fx1 + fw * 0.12f), 0, width - 1);
+                const int iy1 = std::clamp(static_cast<int>(fy1 + fh * 0.12f), 0, height - 1);
+                const int ix2 = std::clamp(static_cast<int>(fx2 - fw * 0.12f), ix1 + 1, width);
+                const int iy2 = std::clamp(static_cast<int>(fy2 - fh * 0.12f), iy1 + 1, height);
+                const int step = std::max(1, std::max(ix2 - ix1, iy2 - iy1) / 64);
+                int samp_tot = 0, samp_dark = 0, samp_bright = 0;
+                for (int y = iy1; y < iy2; y += step) {
+                    const size_t row = static_cast<size_t>(y) * static_cast<size_t>(width) * 3ULL;
+                    for (int x = ix1; x < ix2; x += step) {
+                        const size_t off = row + static_cast<size_t>(x) * 3ULL;
+                        const int lum = rgbLuma(active_rgb[off], active_rgb[off + 1], active_rgb[off + 2]);
+                        ++samp_tot;
+                        if (lum < 80) ++samp_dark;
+                        else if (lum >= 185) ++samp_bright;
+                    }
+                }
+                if (samp_tot <= 0) continue;
+                const float dark_frac = static_cast<float>(samp_dark) / static_cast<float>(samp_tot);
+                const float bright_frac = static_cast<float>(samp_bright) / static_cast<float>(samp_tot);
+                if (dark_frac >= 0.40f && bright_frac >= 0.005f && bright_frac <= 0.45f) {
+                    dark_cands.push_back(DarkCandidate{dbox, static_cast<int>(dq.size())});
+                }
+            }
+        }
+
+        std::sort(dark_cands.begin(), dark_cands.end(),
+                  [](const DarkCandidate& a, const DarkCandidate& b) { return a.area_ds > b.area_ds; });
+        const size_t max_invert_crops = std::min<size_t>(dark_cands.size(), 4);
+        for (size_t ci = 0; ci < max_invert_crops; ++ci) {
+            const BBox& dbox = dark_cands[ci].box;
+            const int pad = 28;
+            const int rx1 = std::max(0, static_cast<int>(std::floor(dbox.x1)) - pad);
+            const int ry1 = std::max(0, static_cast<int>(std::floor(dbox.y1)) - pad);
+            const int rx2 = std::min(width, static_cast<int>(std::ceil(dbox.x2)) + pad);
+            const int ry2 = std::min(height, static_cast<int>(std::ceil(dbox.y2)) + pad);
+            const int cw = rx2 - rx1;
+            const int ch = ry2 - ry1;
+            if (cw < 32 || ch < 32) continue;
+
+            std::vector<uint8_t> inv_crop(static_cast<size_t>(cw) * static_cast<size_t>(ch) * 3ULL);
+            for (int y = 0; y < ch; ++y) {
+                const size_t srow = static_cast<size_t>(ry1 + y) * static_cast<size_t>(width) * 3ULL;
+                const size_t drow = static_cast<size_t>(y) * static_cast<size_t>(cw) * 3ULL;
+                for (int x = 0; x < cw; ++x) {
+                    const size_t soff = srow + static_cast<size_t>(rx1 + x) * 3ULL;
+                    const size_t doff = drow + static_cast<size_t>(x) * 3ULL;
+                    inv_crop[doff + 0] = static_cast<uint8_t>(255 - active_rgb[soff + 0]);
+                    inv_crop[doff + 1] = static_cast<uint8_t>(255 - active_rgb[soff + 1]);
+                    inv_crop[doff + 2] = static_cast<uint8_t>(255 - active_rgb[soff + 2]);
+                }
+            }
+
+            DetectorConfig sub_cfg = config;
+            sub_cfg.is_subpass = true;
+            sub_cfg.auto_deskew_scans = false;
+            sub_cfg.keep_session_alive = true;
+
+            bool rescued_by_yolo = false;
+            try {
+                PageDetectionResult sub_res = detectPage(inv_crop.data(), cw, ch, filename, sub_cfg);
+                for (auto& sd : sub_res.detections) {
+                    if (!is_dialogue_class(sd.class_id)) continue;
+                    sd.bbox.x1 = std::clamp(sd.bbox.x1 + static_cast<float>(rx1), 0.0f, static_cast<float>(width));
+                    sd.bbox.y1 = std::clamp(sd.bbox.y1 + static_cast<float>(ry1), 0.0f, static_cast<float>(height));
+                    sd.bbox.x2 = std::clamp(sd.bbox.x2 + static_cast<float>(rx1), 0.0f, static_cast<float>(width));
+                    sd.bbox.y2 = std::clamp(sd.bbox.y2 + static_cast<float>(ry1), 0.0f, static_cast<float>(height));
+                    if (!sd.bbox.is_valid()) continue;
+                    if (computeIoA(sd.bbox, dbox) < 0.25f && computeIoA(dbox, sd.bbox) < 0.25f) continue;
+
+                    bool dup = false;
+                    for (const auto& ex : result.detections) {
+                        if (ex.class_id == ClassId::SfxIgnore) continue;
+                        if (computeIoU(sd.bbox, ex.bbox) >= 0.35f || computeIoA(sd.bbox, ex.bbox) >= 0.65f) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+
+                    sd.bbox_norm = BBox{
+                        sd.bbox.x1 / static_cast<float>(width),
+                        sd.bbox.y1 / static_cast<float>(height),
+                        sd.bbox.x2 / static_cast<float>(width),
+                        sd.bbox.y2 / static_cast<float>(height)
+                    };
+                    sd.mask.offset_x += rx1;
+                    sd.mask.offset_y += ry1;
+                    for (auto& pt : sd.mask.polygon) {
+                        pt.x += static_cast<float>(rx1);
+                        pt.y += static_cast<float>(ry1);
+                    }
+                    sd.confidence = std::max(sd.confidence, 0.35f);
+                    sd.id = next_det_id++;
+                    result.detections.push_back(std::move(sd));
+                    rescued_by_yolo = true;
+                }
+            } catch (...) {
+                // Fall back to direct dark-core mask synthesis below
+            }
+
+            if (!rescued_by_yolo) {
+                // Direct dark-core mask synthesis for extreme inverted spiky/corner-clipped bubbles
+                const int bx1 = std::clamp(static_cast<int>(std::floor(dbox.x1)), 0, width - 1);
+                const int by1 = std::clamp(static_cast<int>(std::floor(dbox.y1)), 0, height - 1);
+                const int bx2 = std::clamp(static_cast<int>(std::ceil(dbox.x2)), bx1 + 1, width);
+                const int by2 = std::clamp(static_cast<int>(std::ceil(dbox.y2)), by1 + 1, height);
+                const int mw = bx2 - bx1;
+                const int mh = by2 - by1;
+                if (mw >= 24 && mh >= 24) {
+                    BubbleDetection det;
+                    det.id = next_det_id++;
+                    det.class_id = ClassId::SpeechBubble;
+                    det.class_name = class_id_to_string(det.class_id);
+                    det.confidence = 0.42f;
+                    det.bbox = dbox;
+                    det.bbox_norm = BBox{
+                        dbox.x1 / static_cast<float>(width),
+                        dbox.y1 / static_cast<float>(height),
+                        dbox.x2 / static_cast<float>(width),
+                        dbox.y2 / static_cast<float>(height)
+                    };
+                    det.mask.offset_x = bx1;
+                    det.mask.offset_y = by1;
+                    det.mask.width = mw;
+                    det.mask.height = mh;
+                    det.mask.data.assign(static_cast<size_t>(mw) * static_cast<size_t>(mh), 0);
+                    double area_px = 0.0;
+                    for (int y = 0; y < mh; ++y) {
+                        const size_t srow = static_cast<size_t>(by1 + y) * static_cast<size_t>(width) * 3ULL;
+                        const size_t drow = static_cast<size_t>(y) * static_cast<size_t>(mw);
+                        for (int x = 0; x < mw; ++x) {
+                            const size_t off = srow + static_cast<size_t>(bx1 + x) * 3ULL;
+                            const int lum = rgbLuma(active_rgb[off], active_rgb[off + 1], active_rgb[off + 2]);
+                            if (lum < 90) {
+                                det.mask.data[drow + static_cast<size_t>(x)] = 255;
+                                area_px += 1.0;
+                            }
+                        }
+                    }
+                    // Fill bright text holes inside the dark bubble mask
+                    std::vector<uint8_t> ext(static_cast<size_t>(mw) * static_cast<size_t>(mh), 0);
+                    std::vector<int> fq;
+                    fq.reserve(static_cast<size_t>(2 * (mw + mh)));
+                    auto pushExt = [&](int x, int y) {
+                        const int idx = y * mw + x;
+                        if (det.mask.data[static_cast<size_t>(idx)] == 0 && ext[static_cast<size_t>(idx)] == 0) {
+                            ext[static_cast<size_t>(idx)] = 1;
+                            fq.push_back(idx);
+                        }
+                    };
+                    // Only seed non-page-boundary edges as exterior so corner-clipped bubbles stay closed
+                    if (by1 > 0) for (int x = 0; x < mw; ++x) pushExt(x, 0);
+                    if (by2 < height) for (int x = 0; x < mw; ++x) pushExt(x, mh - 1);
+                    if (bx1 > 0) for (int y = 0; y < mh; ++y) pushExt(0, y);
+                    if (bx2 < width) for (int y = 0; y < mh; ++y) pushExt(mw - 1, y);
+                    size_t fhead = 0;
+                    while (fhead < fq.size()) {
+                        const int cur = fq[fhead++];
+                        const int cx = cur % mw;
+                        const int cy = cur / mw;
+                        if (cx > 0) pushExt(cx - 1, cy);
+                        if (cx + 1 < mw) pushExt(cx + 1, cy);
+                        if (cy > 0) pushExt(cx, cy - 1);
+                        if (cy + 1 < mh) pushExt(cx, cy + 1);
+                    }
+                    for (size_t i = 0; i < det.mask.data.size(); ++i) {
+                        if (det.mask.data[i] == 0 && ext[i] == 0) {
+                            det.mask.data[i] = 255;
+                            area_px += 1.0;
+                        }
+                    }
+                    det.mask.area_px = area_px;
+                    det.mask.polygon = extractSimplifiedPolygon(det.mask);
+                    result.detections.push_back(std::move(det));
+                }
+            }
+        }
+    }
+
     if (!config.is_subpass) {
         runGeometryPostproc(result, config, active_rgb);
         applyV25CvStack(result, active_rgb, width, height, config);
@@ -1245,8 +1545,7 @@ bool Yolo11SegBackend::passesInkCritic(
     }
 
     std::vector<uint8_t> gray(static_cast<size_t>(gw) * static_cast<size_t>(gh));
-    std::vector<uint8_t> border_luma;
-    border_luma.reserve(static_cast<size_t>(2 * (gw + gh)));
+    std::array<int, 256> luma_hist{};
 
     for (int gy = 0; gy < gh; ++gy) {
         const int sy = std::min(iy2 - 1, iy1 + gy * step_y);
@@ -1257,17 +1556,22 @@ bool Yolo11SegBackend::passesInkCritic(
             const size_t idx = (src_row + static_cast<size_t>(sx)) * 3ULL;
             const uint8_t lum = static_cast<uint8_t>(rgbLuma(rgbData[idx], rgbData[idx + 1], rgbData[idx + 2]));
             gray[dst_row + static_cast<size_t>(gx)] = lum;
-            if (gy == 0 || gy == gh - 1 || gx == 0 || gx == gw - 1) {
-                border_luma.push_back(lum);
-            }
+            ++luma_hist[lum];
         }
     }
 
-    int bg_luma = 240;
-    if (!border_luma.empty()) {
-        const size_t mid = border_luma.size() / 2;
-        std::nth_element(border_luma.begin(), border_luma.begin() + static_cast<ptrdiff_t>(mid), border_luma.end());
-        bg_luma = static_cast<int>(border_luma[mid]);
+    // True interior local background median (robust to borders & sunburst rays)
+    int local_bg_median = 240;
+    {
+        const int half = static_cast<int>(gray.size()) / 2;
+        int acc = 0;
+        for (int b = 0; b < 256; ++b) {
+            acc += luma_hist[static_cast<size_t>(b)];
+            if (acc >= half) {
+                local_bg_median = b;
+                break;
+            }
+        }
     }
 
     // High-contrast dual-polarity check: white-stroked dark text floating over gray halftone screentone
@@ -1285,17 +1589,15 @@ bool Yolo11SegBackend::passesInkCritic(
         return true;
     }
 
-    const bool dark_bg = (bg_luma < 128);
-    const int thresh = dark_bg
-        ? std::clamp(bg_luma + 42, 65, 195)
-        : std::clamp(bg_luma - 42, 60, 195);
-
+    // Bidirectional contrast (|pixel_luma - local_bg_median| >= 35):
+    // supports BOTH dark-ink-on-light-fill AND light-ink-on-dark-fill (local_bg_median < 85).
+    const bool dark_bg = (local_bg_median < 85);
     std::vector<uint8_t> ink(gray.size(), 0);
     int ink_count = 0;
     for (size_t i = 0; i < gray.size(); ++i) {
         const int v = static_cast<int>(gray[i]);
-        const bool is_ink = dark_bg ? (v > thresh) : (v < thresh);
-        if (is_ink) {
+        const int diff = dark_bg ? (v - local_bg_median) : std::abs(v - local_bg_median);
+        if (diff >= 35) {
             ink[i] = 1;
             ++ink_count;
         }
@@ -1303,7 +1605,7 @@ bool Yolo11SegBackend::passesInkCritic(
 
     const float total_px = static_cast<float>(gray.size());
     const float ink_ratio = static_cast<float>(ink_count) / total_px;
-    if (ink_ratio < 0.005f || ink_ratio > 0.78f) {
+    if (ink_ratio > 0.78f) {
         return false;
     }
 
@@ -1346,7 +1648,12 @@ bool Yolo11SegBackend::passesInkCritic(
     if (distinct_components < 1) {
         return false;
     }
-    if (strict_rescue && distinct_components < 2 && ink_ratio < 0.02f) {
+    // Sunburst-safe floor: >= 0.35% ink OR >= 2 character components passes
+    // (preserves "!?" and small centered dialogue inside wide radial sunbursts).
+    if (ink_ratio < 0.0035f && distinct_components < 2) {
+        return false;
+    }
+    if (strict_rescue && distinct_components < 2 && ink_ratio < 0.0035f) {
         return false;
     }
 

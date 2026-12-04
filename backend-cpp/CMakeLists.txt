@@ -5,7 +5,7 @@ if(POLICY CMP0135)
 endif()
 
 project(Vellum
-    VERSION 3.0.0
+    VERSION 3.1.0
     DESCRIPTION "Vellum Native Modern C++17 Backend & WebView2 Desktop Host"
     LANGUAGES C CXX
 )
@@ -58,12 +58,12 @@ FetchContent_MakeAvailable(nlohmann_json)
 # ------------------------------------------------------------------------------
 # 3. Microsoft Edge WebView2 SDK headers + webview/webview (zero vcpkg/nuget)
 # ------------------------------------------------------------------------------
-set(MANGAFLOW_WEBVIEW2_VERSION "1.0.2903.40" CACHE STRING "Microsoft.Web.WebView2 SDK version")
+set(VELLUM_WEBVIEW2_VERSION "1.0.2903.40" CACHE STRING "Microsoft.Web.WebView2 SDK version")
 
 FetchContent_Declare(
     microsoft_web_webview2
-    URL "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/${MANGAFLOW_WEBVIEW2_VERSION}/microsoft.web.webview2.${MANGAFLOW_WEBVIEW2_VERSION}.nupkg"
-    DOWNLOAD_NAME "Microsoft.Web.WebView2.${MANGAFLOW_WEBVIEW2_VERSION}.zip"
+    URL "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/${VELLUM_WEBVIEW2_VERSION}/microsoft.web.webview2.${VELLUM_WEBVIEW2_VERSION}.nupkg"
+    DOWNLOAD_NAME "Microsoft.Web.WebView2.${VELLUM_WEBVIEW2_VERSION}.zip"
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(microsoft_web_webview2)
@@ -89,13 +89,9 @@ FetchContent_MakeAvailable(webview)
 # ------------------------------------------------------------------------------
 # 4. Official Prebuilt ONNX Runtime (win-x64: CUDA [Universal default] / DML / CPU)
 # ------------------------------------------------------------------------------
-if(DEFINED MANGAFLOW_ORT_BACKEND AND NOT DEFINED VELLUM_ORT_BACKEND)
-    set(VELLUM_ORT_BACKEND "${MANGAFLOW_ORT_BACKEND}" CACHE STRING "ONNX Runtime prebuilt backend: CUDA (universal default with safe CPU fallback), DML, CPU, or AUTO")
-else()
-    set(VELLUM_ORT_BACKEND "CUDA" CACHE STRING "ONNX Runtime prebuilt backend: CUDA (universal default with safe CPU fallback), DML, CPU, or AUTO")
-endif()
+set(VELLUM_ORT_BACKEND "CUDA" CACHE STRING "ONNX Runtime prebuilt backend: CUDA (universal default with safe CPU fallback), DML, CPU, or AUTO")
 set_property(CACHE VELLUM_ORT_BACKEND PROPERTY STRINGS CUDA DML DIRECTML CPU AUTO)
-set(MANGAFLOW_ORT_URL "" CACHE STRING "Optional custom URL to an official onnxruntime-win-x64 zip/nupkg archive")
+set(VELLUM_ORT_URL "" CACHE STRING "Optional custom URL to an official onnxruntime-win-x64 zip/nupkg archive")
 
 string(TOUPPER "${VELLUM_ORT_BACKEND}" _RESOLVED_ORT_BACKEND)
 if(_RESOLVED_ORT_BACKEND STREQUAL "DML")
@@ -107,8 +103,8 @@ if(_RESOLVED_ORT_BACKEND STREQUAL "AUTO")
     message(STATUS "[Vellum] AUTO backend -> selecting Microsoft.ML.OnnxRuntime.Gpu (CUDA + safe CPU fallback)")
 endif()
 
-if(MANGAFLOW_ORT_URL)
-    set(_ORT_DOWNLOAD_URL "${MANGAFLOW_ORT_URL}")
+if(VELLUM_ORT_URL)
+    set(_ORT_DOWNLOAD_URL "${VELLUM_ORT_URL}")
     set(_ORT_DOWNLOAD_NAME "onnxruntime-win-x64-custom.zip")
 elseif(_RESOLVED_ORT_BACKEND STREQUAL "DIRECTML")
     set(_ORT_VERSION "1.24.4")
@@ -166,9 +162,9 @@ set_target_properties(onnxruntime::onnxruntime PROPERTIES
     INTERFACE_INCLUDE_DIRECTORIES "${ONNXRUNTIME_INCLUDE_DIR}"
 )
 
-set(MANGAFLOW_HAS_DML 0)
+set(VELLUM_HAS_DML 0)
 if(EXISTS "${ONNXRUNTIME_INCLUDE_DIR}/dml_provider_factory.h")
-    set(MANGAFLOW_HAS_DML 1)
+    set(VELLUM_HAS_DML 1)
 endif()
 
 # ------------------------------------------------------------------------------
@@ -214,27 +210,27 @@ set_target_properties(stb::headers PROPERTIES
 message(STATUS "[Vellum] ONNX Runtime backend : ${VELLUM_ORT_BACKEND} (resolved: ${_RESOLVED_ORT_BACKEND})")
 message(STATUS "[Vellum] ONNX Runtime include : ${ONNXRUNTIME_INCLUDE_DIR}")
 message(STATUS "[Vellum] ONNX Runtime lib dir : ${ONNXRUNTIME_LIB_DIR}")
-message(STATUS "[Vellum] DirectML header      : ${MANGAFLOW_HAS_DML}")
+message(STATUS "[Vellum] DirectML header      : ${VELLUM_HAS_DML}")
 message(STATUS "[Vellum] miniz source dir     : ${miniz_prebuilt_SOURCE_DIR}")
 message(STATUS "[Vellum] stb include dir      : ${stb_headers_SOURCE_DIR}")
 
 # ------------------------------------------------------------------------------
 # 6. Native Windows GUI Executable (WIN32 subsystem = zero black console window)
 # ------------------------------------------------------------------------------
-set(MANGAFLOW_RC_FILE "")
-set(MANGAFLOW_ICON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../packaging/icon.ico")
-if(EXISTS "${MANGAFLOW_ICON_PATH}")
-    file(TO_NATIVE_PATH "${MANGAFLOW_ICON_PATH}" _ICON_NATIVE)
-    string(REPLACE "\\" "\\\\" MANGAFLOW_ICON_RC_PATH "${_ICON_NATIVE}")
-    set(MANGAFLOW_RC_FILE "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
+set(VELLUM_RC_FILE "")
+set(VELLUM_ICON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../packaging/icon.ico")
+if(EXISTS "${VELLUM_ICON_PATH}")
+    file(TO_NATIVE_PATH "${VELLUM_ICON_PATH}" _ICON_NATIVE)
+    string(REPLACE "\\" "\\\\" VELLUM_ICON_RC_PATH "${_ICON_NATIVE}")
+    set(VELLUM_RC_FILE "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
     configure_file(
         "${CMAKE_CURRENT_SOURCE_DIR}/src/app.rc.in"
-        "${MANGAFLOW_RC_FILE}"
+        "${VELLUM_RC_FILE}"
         @ONLY
     )
 endif()
 
-add_executable(MangaFlowAI WIN32
+add_executable(VellumCore WIN32
     src/main.cpp
     src/app_context.hpp
     src/app_context.cpp
@@ -282,26 +278,27 @@ add_executable(MangaFlowAI WIN32
     src/pipeline/math_nlp_qc.hpp
     src/pipeline/math_nlp_qc.cpp
     src/pipeline/translator.cpp
-    ${MANGAFLOW_RC_FILE}
+    ${VELLUM_RC_FILE}
 )
 
-set_target_properties(MangaFlowAI PROPERTIES
-    OUTPUT_NAME "Vellum"
+set_target_properties(VellumCore PROPERTIES
+    OUTPUT_NAME "Vellum_Core"
 )
 
-target_compile_features(MangaFlowAI PRIVATE cxx_std_17)
+target_compile_features(VellumCore PRIVATE cxx_std_17)
 
-target_compile_definitions(MangaFlowAI PRIVATE
+target_compile_definitions(VellumCore PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _WIN32_WINNT=0x0A00
     UNICODE
     _UNICODE
-    MANGAFLOW_HAS_DML=${MANGAFLOW_HAS_DML}
+    VELLUM_HAS_DML=${VELLUM_HAS_DML}
+    MANGAFLOW_HAS_DML=${VELLUM_HAS_DML}
 )
 
 if(MSVC)
-    target_compile_options(MangaFlowAI PRIVATE
+    target_compile_options(VellumCore PRIVATE
         /W4
         /utf-8
         /permissive-
@@ -312,7 +309,7 @@ if(MSVC)
         $<$<CONFIG:Release>:/Gy>
         $<$<CONFIG:Release>:/Gw>
     )
-    target_link_options(MangaFlowAI PRIVATE
+    target_link_options(VellumCore PRIVATE
         $<$<CONFIG:Release>:/LTCG>
         $<$<CONFIG:Release>:/INCREMENTAL:NO>
         $<$<CONFIG:Release>:/OPT:REF>
@@ -320,7 +317,7 @@ if(MSVC)
     )
 endif()
 
-target_link_libraries(MangaFlowAI PRIVATE
+target_link_libraries(VellumCore PRIVATE
     httplib::httplib
     nlohmann_json::nlohmann_json
     webview::core_static
@@ -337,13 +334,13 @@ target_link_libraries(MangaFlowAI PRIVATE
     uuid
 )
 
-# Copy ONNX Runtime DLLs next to Vellum.exe after every build
+# Copy ONNX Runtime DLLs next to Vellum_Core.exe after every build
 file(GLOB ONNXRUNTIME_RUNTIME_DLLS "${ONNXRUNTIME_LIB_DIR}/*.dll")
 foreach(_dll IN LISTS ONNXRUNTIME_RUNTIME_DLLS)
-    add_custom_command(TARGET MangaFlowAI POST_BUILD
+    add_custom_command(TARGET VellumCore POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${_dll}"
-            "$<TARGET_FILE_DIR:MangaFlowAI>"
+            "$<TARGET_FILE_DIR:VellumCore>"
         COMMENT "Copying ONNX Runtime DLL: ${_dll}"
     )
 endforeach()
@@ -353,31 +350,31 @@ set(VELLUM_CUDA_RUNTIME_BIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build_deps/cuda_run
 if(_RESOLVED_ORT_BACKEND STREQUAL "CUDA" AND EXISTS "${VELLUM_CUDA_RUNTIME_BIN_DIR}")
     file(GLOB VELLUM_CUDA_RUNTIME_DLLS "${VELLUM_CUDA_RUNTIME_BIN_DIR}/*.dll")
     foreach(_cuda_dll IN LISTS VELLUM_CUDA_RUNTIME_DLLS)
-        add_custom_command(TARGET MangaFlowAI POST_BUILD
+        add_custom_command(TARGET VellumCore POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${_cuda_dll}"
-                "$<TARGET_FILE_DIR:MangaFlowAI>"
+                "$<TARGET_FILE_DIR:VellumCore>"
             COMMENT "Copying CUDA Runtime DLL: ${_cuda_dll}"
         )
     endforeach()
 endif()
 
 # ------------------------------------------------------------------------------
-# 7. Root One-Click Native Launcher (`Manga/Vellum.exe`)
+# 7. Root One-Click Native Launcher (`Vellum.exe`)
 # ------------------------------------------------------------------------------
-add_executable(MangaFlowCppLauncher WIN32
+add_executable(VellumLauncher WIN32
     src/launcher.cpp
-    ${MANGAFLOW_RC_FILE}
+    ${VELLUM_RC_FILE}
 )
 
-set_target_properties(MangaFlowCppLauncher PROPERTIES
-    OUTPUT_NAME "Vellum-Launcher"
+set_target_properties(VellumLauncher PROPERTIES
+    OUTPUT_NAME "Vellum"
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
 
-target_compile_features(MangaFlowCppLauncher PRIVATE cxx_std_17)
+target_compile_features(VellumLauncher PRIVATE cxx_std_17)
 
-target_compile_definitions(MangaFlowCppLauncher PRIVATE
+target_compile_definitions(VellumLauncher PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _WIN32_WINNT=0x0A00
@@ -386,7 +383,7 @@ target_compile_definitions(MangaFlowCppLauncher PRIVATE
 )
 
 if(MSVC)
-    target_compile_options(MangaFlowCppLauncher PRIVATE
+    target_compile_options(VellumLauncher PRIVATE
         /W4
         /utf-8
         /permissive-
@@ -396,7 +393,7 @@ if(MSVC)
         $<$<CONFIG:Release>:/Gy>
         $<$<CONFIG:Release>:/Gw>
     )
-    target_link_options(MangaFlowCppLauncher PRIVATE
+    target_link_options(VellumLauncher PRIVATE
         $<$<CONFIG:Release>:/LTCG>
         $<$<CONFIG:Release>:/INCREMENTAL:NO>
         $<$<CONFIG:Release>:/OPT:REF>
@@ -441,7 +438,8 @@ target_compile_definitions(vellum_det_bench PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _WIN32_WINNT=0x0A00
-    MANGAFLOW_HAS_DML=${MANGAFLOW_HAS_DML}
+    VELLUM_HAS_DML=${VELLUM_HAS_DML}
+    MANGAFLOW_HAS_DML=${VELLUM_HAS_DML}
 )
 
 if(MSVC)
@@ -540,7 +538,8 @@ target_compile_definitions(test_v25_audit PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _WIN32_WINNT=0x0A00
-    MANGAFLOW_HAS_DML=${MANGAFLOW_HAS_DML}
+    VELLUM_HAS_DML=${VELLUM_HAS_DML}
+    MANGAFLOW_HAS_DML=${VELLUM_HAS_DML}
 )
 
 if(MSVC)

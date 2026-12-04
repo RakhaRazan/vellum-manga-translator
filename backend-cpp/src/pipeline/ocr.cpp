@@ -649,11 +649,36 @@ std::vector<OcrBubbleInput> OcrEngine::parse_bubbles_json(const std::string& raw
                 item.text_direction = (bh > static_cast<int>(std::lround(bw * 1.2))) ? "vertical" : "horizontal";
             }
 
-            if (entry.contains("polygon") && entry["polygon"].is_array()) {
+            if (entry.contains("room_polygon") && entry["room_polygon"].is_array() && entry["room_polygon"].size() >= 3) {
+                for (const auto& pt : entry["room_polygon"]) {
+                    if (pt.is_array() && pt.size() >= 2) {
+                        item.polygon.push_back({parse_json_int(pt[0], "px"), parse_json_int(pt[1], "py")});
+                    }
+                }
+            } else if (entry.contains("polygon") && entry["polygon"].is_array()) {
                 for (const auto& pt : entry["polygon"]) {
                     if (pt.is_array() && pt.size() >= 2) {
                         item.polygon.push_back({parse_json_int(pt[0], "px"), parse_json_int(pt[1], "py")});
                     }
+                }
+            }
+            if (entry.contains("safe_bbox") && entry["safe_bbox"].is_array() && entry["safe_bbox"].size() >= 4) {
+                const auto sb = parse_bbox_array(entry["safe_bbox"]);
+                // Union safe_bbox with room_polygon/polygon bbox so multi-lobe bubbles never collapse to a corner pocket
+                int ux1 = sb[0], uy1 = sb[1], ux2 = sb[2], uy2 = sb[3];
+                for (const auto& pt : item.polygon) {
+                    ux1 = std::min(ux1, pt[0]);
+                    uy1 = std::min(uy1, pt[1]);
+                    ux2 = std::max(ux2, pt[0]);
+                    uy2 = std::max(uy2, pt[1]);
+                }
+                if (ux2 > ux1 && uy2 > uy1) {
+                    item.bbox = {
+                        std::min(item.bbox[0], ux1),
+                        std::min(item.bbox[1], uy1),
+                        std::max(item.bbox[2], ux2),
+                        std::max(item.bbox[3], uy2)
+                    };
                 }
             }
             if (item.polygon.size() < 4) {
@@ -3418,9 +3443,9 @@ std::vector<std::string> OcrEngine::recognize_rapid_page_batched(const std::vect
             workers.reserve(num_workers);
             for (size_t w = 0; w < num_workers; ++w) {
                 workers.emplace_back([&]() {
-                    while (true) {
-                        const size_t k = next_k.fetch_add(1, std::memory_order_relaxed);
-                        if (k >= fb_indices.size()) break;
+                    for (size_t k = next_k.fetch_add(1, std::memory_order_relaxed);
+                         k < fb_indices.size();
+                         k = next_k.fetch_add(1, std::memory_order_relaxed)) {
                         const size_t idx = fb_indices[k];
                         const std::string fb = recognize_rapid_crop(clean_crops[idx]);
                         if (!fb.empty()) out_texts[idx] = fb;
@@ -3692,9 +3717,25 @@ OcrStageResult OcrEngine::recognize_rgb(
     std::vector<RgbImage> clean_crops;
     clean_crops.reserve(bubbles.size());
     for (size_t idx = 0; idx < bubbles.size(); ++idx) {
+        std::array<int, 4> ocr_box = bubbles[idx].bbox;
+        if (bubbles[idx].polygon.size() >= 3) {
+            int px1 = ocr_box[0], py1 = ocr_box[1], px2 = ocr_box[2], py2 = ocr_box[3];
+            for (const auto& pt : bubbles[idx].polygon) {
+                px1 = std::min(px1, pt[0]);
+                py1 = std::min(py1, pt[1]);
+                px2 = std::max(px2, pt[0]);
+                py2 = std::max(py2, pt[1]);
+            }
+            ocr_box = {
+                clampi(px1, 0, width),
+                clampi(py1, 0, height),
+                clampi(px2, 0, width),
+                clampi(py2, 0, height)
+            };
+        }
         std::array<int, 4> crop_rect{0, 0, 0, 0};
         RgbImage clean_crop = crop_bbox_clean(
-            rgb_data, width, height, bubbles[idx].bbox, clean_border, &crop_rect);
+            rgb_data, width, height, ocr_box, clean_border, &crop_rect);
         if (blank_neighbor_masks_in_crop(
                 clean_crop.data, clean_crop.width, clean_crop.height,
                 crop_rect, idx, block_glyph_masks)) {
@@ -3710,39 +3751,8 @@ OcrStageResult OcrEngine::recognize_rgb(
         clean_crops.push_back(std::move(clean_crop));
     }
 
-    // #10: Perona-Malik Anisotropic Diffusion Denoiser (0 ms on clean digital scans;
-    // smooths JPEG ringing/grain on degraded scans while preserving sharp text edges).
-    // Deferred per-crop right before inference (runs in parallel inside the worker pool).
-    std::vector<uint8_t> crop_denoised(bubbles.size(), 0);
-    auto ensure_crop_denoised = [&](size_t idx) {
-        if (!crop_denoised[idx]) {
-            math_ocr::denoiseCropPeronaMalikIfNoisy(
-                clean_crops[idx].data.data(), clean_crops[idx].width, clean_crops[idx].height);
-            crop_denoised[idx] = 1;
-        }
-    };
-    auto denoise_all_crops_for_batch = [&]() {
-        if (bubbles.size() <= 1) {
-            if (!bubbles.empty()) ensure_crop_denoised(0);
-            return;
-        }
-        const size_t n_workers = std::min(bubbles.size(), static_cast<size_t>(ocr_cpu_worker_count()));
-        std::atomic<size_t> cur{0};
-        std::vector<std::thread> threads;
-        threads.reserve(n_workers);
-        for (size_t w = 0; w < n_workers; ++w) {
-            threads.emplace_back([&]() {
-                while (true) {
-                    const size_t i = cur.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= bubbles.size()) break;
-                    ensure_crop_denoised(i);
-                }
-            });
-        }
-        for (auto& th : threads) {
-            if (th.joinable()) th.join();
-        }
-    };
+    auto ensure_crop_denoised = [&](size_t) {};
+    auto denoise_all_crops_for_batch = [&]() {};
 
     const bool using_manga =
         (effective_model == "manga-ocr") ||
@@ -3938,9 +3948,9 @@ OcrStageResult OcrEngine::recognize_rgb(
             for (size_t w = 0; w < num_workers; ++w) {
                 workers.emplace_back([&]() {
                     try {
-                        while (true) {
-                            const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                            if (idx >= bubbles.size()) break;
+                        for (size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                             idx < bubbles.size();
+                             idx = next_idx.fetch_add(1, std::memory_order_relaxed)) {
                             ensure_crop_denoised(idx);
                             if (using_manga) {
                                 recognized_texts[idx] =

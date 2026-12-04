@@ -74,17 +74,6 @@ std::vector<int> computeWebtoonSeamSplits(
     float gamma = 4.0f);
 
 // -----------------------------------------------------------------------------
-// #15 — Discrete Curvature + Ray-Casting Speaker Clustering
-// -----------------------------------------------------------------------------
-/// Find sharp outward speech-bubble tail tips (interior angle < 45 deg) from each
-/// bubble's `room_polygon` / mask contour, cast rays along outward bisectors within
-/// the same panel, and cluster bubbles whose rays converge (or share conjoined necks)
-/// into `BubbleDetection::speaker_cluster_id`.
-void clusterSpeakersByTailRays(
-    std::vector<BubbleDetection>& detections,
-    const std::vector<PanelDetection>& panels);
-
-// -----------------------------------------------------------------------------
 // #16 — Anisotropic DBSCAN + Bresenham Line-of-Sight Barrier
 // -----------------------------------------------------------------------------
 /// Check if the integer Bresenham line between (x0, y0) and (x1, y1) crosses a thick

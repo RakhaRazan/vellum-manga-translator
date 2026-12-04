@@ -1581,9 +1581,44 @@ const MemoTextNode = React.memo(
           perfectDrawEnabled={false}
         />
 
-        {/* Isolated paint group for two-pass outside stroke + fill */}
+        {/* Isolated paint group for two-pass outside stroke + fill, clipped strictly to bubble bounds (+3px stroke margin) */}
         {!block.ignored && (
-        <KonvaGroup ref={paintGroupRef} opacity={groupAlpha} listening={false}>
+        <KonvaGroup
+          ref={paintGroupRef}
+          opacity={groupAlpha}
+          listening={false}
+          clipFunc={(ctx) => {
+            const margin = 3;
+            const poly = Array.isArray(block?.room_polygon) && block.room_polygon.length >= 3
+              ? block.room_polygon
+              : null;
+            ctx.beginPath();
+            if (poly) {
+              let cx = 0;
+              let cy = 0;
+              for (let i = 0; i < poly.length; i += 1) {
+                cx += Number(poly[i][0]) - geom.x;
+                cy += Number(poly[i][1]) - geom.y;
+              }
+              cx /= poly.length;
+              cy /= poly.length;
+              for (let i = 0; i < poly.length; i += 1) {
+                const lx = Number(poly[i][0]) - geom.x;
+                const ly = Number(poly[i][1]) - geom.y;
+                const dx = lx - cx;
+                const dy = ly - cy;
+                const len = Math.hypot(dx, dy) || 1;
+                const ex = lx + (dx / len) * margin;
+                const ey = ly + (dy / len) * margin;
+                if (i === 0) ctx.moveTo(ex, ey);
+                else ctx.lineTo(ex, ey);
+              }
+              ctx.closePath();
+            } else {
+              ctx.rect(-margin, -margin, geom.width + margin * 2, geom.height + margin * 2);
+            }
+          }}
+        >
           {isCurvedPath && curvedPathData ? (
             <>
               {hasOutline && (
@@ -1623,14 +1658,24 @@ const MemoTextNode = React.memo(
               {/* Pass 1 & 2: Two-pass outside stroke + fill with inline **bold** / *italic* run support */}
               {lines.map((line, idx) => {
                 const rawLine = String(line.text || '');
+                const clipExpand = 3;
+                const baseW = Math.max(1, line.width || 0);
+                const renderX =
+                  meta.align === 'left'
+                    ? line.localX
+                    : line.localX - clipExpand;
+                const renderW =
+                  meta.align === 'center'
+                    ? baseW + 2 * clipExpand
+                    : baseW + clipExpand;
                 if (!rawLine.includes('*')) {
                   return (
                     <React.Fragment key={`l_${idx}`}>
                       {hasOutline && (
                         <KonvaText
-                          x={line.localX}
+                          x={renderX}
                           y={line.localY}
-                          width={Math.max(1, line.width)}
+                          width={renderW}
                           height={pitch}
                           text={rawLine}
                           fontSize={fontSize}
@@ -1650,9 +1695,9 @@ const MemoTextNode = React.memo(
                         />
                       )}
                       <KonvaText
-                        x={line.localX}
+                        x={renderX}
                         y={line.localY}
-                        width={Math.max(1, line.width)}
+                        width={renderW}
                         height={pitch}
                         text={rawLine}
                         fontSize={fontSize}

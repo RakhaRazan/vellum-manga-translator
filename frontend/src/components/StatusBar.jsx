@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Activity, Cpu, Crosshair, Loader2, Maximize2, Server } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import useEditorStore from '../store/useEditorStore.js';
@@ -178,6 +178,18 @@ export default function StatusBar({
 
   const activePageStatus = activePage?.status;
   const isProcessing = activePageStatus === 'processing' || anyPageProcessing;
+  const refreshTelemetry = useCallback(async () => {
+    if (!apiBaseUrl) return;
+    try {
+      const resp = await fetch(`${apiBaseUrl}/api/telemetry/llm`);
+      if (!resp.ok) return;
+      const json = await resp.json();
+      setLiveTelemetry(json);
+    } catch {
+      // ignore transient errors
+    }
+  }, [apiBaseUrl]);
+
   useEffect(() => {
     if (!apiBaseUrl) return undefined;
     let cancelled = false;
@@ -194,8 +206,8 @@ export default function StatusBar({
     if (isProcessing || activePageStatus === 'done' || telemetryOpen) {
       poll();
     }
-    if (!isProcessing) return undefined;
-    const id = window.setInterval(poll, 3000);
+    if (!isProcessing && !telemetryOpen) return undefined;
+    const id = window.setInterval(poll, 2000);
     return () => {
       cancelled = true;
       window.clearInterval(id);
@@ -418,6 +430,8 @@ export default function StatusBar({
         onClose={() => setTelemetryOpen(false)}
         apiBaseUrl={apiBaseUrl}
         provider={activeProviderId}
+        liveTelemetry={liveTelemetry}
+        onRefresh={refreshTelemetry}
       />
     </footer>
   );

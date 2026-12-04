@@ -1286,7 +1286,9 @@ std::vector<RectI> detectPanelsClassicCV(
     // Gutter-projection recursive split on any oversized panel spanning > 55% of page.
     std::vector<RectI> split_panels;
     std::vector<RectI> work = std::move(small_panels);
-    while (!work.empty()) {
+    int split_guard = 0;
+    while (!work.empty() && split_guard < 32) {
+        ++split_guard;
         const RectI r = work.back();
         work.pop_back();
         const int rw = r.width();
@@ -1542,7 +1544,8 @@ std::vector<size_t> sortReadingOrderPanelFirst(
 void assignSpeakerClusters(
     std::vector<BubbleDetection>& detections,
     const std::vector<PanelDetection>& panels) {
-    clusterSpeakersByTailRays(detections, panels);
+    (void)detections;
+    (void)panels;
 }
 
 }  // namespace vellum::detector

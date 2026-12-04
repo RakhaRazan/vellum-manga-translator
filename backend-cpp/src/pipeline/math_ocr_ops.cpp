@@ -151,7 +151,7 @@ uint32_t firstUtf8Codepoint(std::string_view s) noexcept {
 }
 
 ScriptKind classifyCp(uint32_t cp) noexcept {
-    if (cp == 0x30FC) return ScriptKind::Prolonged;               // ー
+    if (cp == 0x30FC) return ScriptKind::Prolonged;               // Ã£Æ’Â¼
     if (cp >= 0x30A1 && cp <= 0x30FA) return ScriptKind::Katakana;
     if (cp >= 0x3041 && cp <= 0x309F) return ScriptKind::Hiragana;
     if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF)) return ScriptKind::Kanji;
@@ -161,7 +161,7 @@ ScriptKind classifyCp(uint32_t cp) noexcept {
 }  // namespace
 
 // =============================================================================
-// #3 — O(1) Integral-Image Sauvola + 2D Structure Tensor + 1:1 Square Padding
+// #3 Ã¢â‚¬â€ O(1) Integral-Image Sauvola + 2D Structure Tensor + 1:1 Square Padding
 // =============================================================================
 
 void computeSauvolaMask(
@@ -489,7 +489,7 @@ SquarePaddedRgb trimAndSquarePadRgb(
 }
 
 // =============================================================================
-// #9 — Perceptual OKLab + 2-3 Component EM GMM
+// #9 Ã¢â‚¬â€ Perceptual OKLab + 2-3 Component EM GMM
 // =============================================================================
 
 OklabColor srgbToOklab(uint8_t r, uint8_t g, uint8_t b) noexcept {
@@ -519,392 +519,8 @@ float oklabDeltaE(const OklabColor& c1, const OklabColor& c2) noexcept {
     return std::sqrt(dL * dL + da * da + db * db);
 }
 
-OklabGmmResult segmentColorBubbleOklabGmm(
-    const uint8_t* page_rgb,
-    int page_w,
-    int page_h,
-    int roi_x1,
-    int roi_y1,
-    int roi_x2,
-    int roi_y2,
-    int core_x1,
-    int core_y1,
-    int core_x2,
-    int core_y2) {
-    OklabGmmResult res;
-    if (!page_rgb || page_w <= 0 || page_h <= 0) return res;
-
-    roi_x1 = std::clamp(roi_x1, 0, page_w);
-    roi_y1 = std::clamp(roi_y1, 0, page_h);
-    roi_x2 = std::clamp(roi_x2, roi_x1, page_w);
-    roi_y2 = std::clamp(roi_y2, roi_y1, page_h);
-    const int rw = roi_x2 - roi_x1;
-    const int rh = roi_y2 - roi_y1;
-    if (rw < 8 || rh < 8) return res;
-
-    // 1. Subsample up to ~1024 pixels in OKLab and check chroma variance.
-    const int total_px = rw * rh;
-    const int step = std::max(1, static_cast<int>(std::sqrt(static_cast<double>(total_px) / 1024.0)));
-
-    struct Sample {
-        OklabColor lab;
-        bool in_core = false;
-    };
-    std::vector<Sample> samples;
-    samples.reserve(1200);
-
-    double sum_c = 0.0;
-    double sum_c2 = 0.0;
-    float max_c = 0.0f;
-
-    for (int ly = 0; ly < rh; ly += step) {
-        const int gy = roi_y1 + ly;
-        const size_t rgb_row = static_cast<size_t>(gy) * static_cast<size_t>(page_w) * 3ULL;
-        const bool y_in = (gy >= core_y1 && gy < core_y2);
-        for (int lx = 0; lx < rw; lx += step) {
-            const int gx = roi_x1 + lx;
-            const uint8_t* px = page_rgb + rgb_row + static_cast<size_t>(gx) * 3ULL;
-            const OklabColor lab = srgbToOklab(px[0], px[1], px[2]);
-            const float chroma = std::hypot(lab.a, lab.b);
-            sum_c += static_cast<double>(chroma);
-            sum_c2 += static_cast<double>(chroma) * static_cast<double>(chroma);
-            max_c = std::max(max_c, chroma);
-            samples.push_back(Sample{lab, y_in && (gx >= core_x1 && gx < core_x2)});
-        }
-    }
-
-    if (samples.size() < 24) return res;
-    const double mean_c = sum_c / static_cast<double>(samples.size());
-    const double var_c = std::max(0.0, (sum_c2 / static_cast<double>(samples.size())) - mean_c * mean_c);
-    const double std_c = std::sqrt(var_c);
-
-    // Fast exit for standard grayscale / B&W manga bubbles.
-    if (max_c < 0.075f || std_c < 0.022) {
-        return res;
-    }
-
-    // 2. Initialize 3-component diagonal GMM in OKLab:
-    //    k=0: outer-ring (background) mean, k=1: farthest point (text), k=2: farthest from {0,1} (outline).
-    constexpr int K = 3;
-    std::array<OklabColor, K> mu{};
-    std::array<OklabColor, K> var{};
-    std::array<float, K> pi{0.55f, 0.30f, 0.15f};
-
-    // Component 0: mean of non-core (outer ring) samples
-    double bgL = 0.0, bga = 0.0, bgb = 0.0;
-    int bg_n = 0;
-    for (const auto& s : samples) {
-        if (!s.in_core) {
-            bgL += s.lab.L;
-            bga += s.lab.a;
-            bgb += s.lab.b;
-            ++bg_n;
-        }
-    }
-    if (bg_n > 0) {
-        mu[0] = OklabColor{static_cast<float>(bgL / bg_n), static_cast<float>(bga / bg_n), static_cast<float>(bgb / bg_n)};
-    } else {
-        mu[0] = samples.front().lab;
-    }
-
-    // Component 1: core sample farthest from mu[0]
-    float best_d1 = -1.0f;
-    mu[1] = mu[0];
-    for (const auto& s : samples) {
-        if (!s.in_core) continue;
-        const float d = oklabDeltaE(s.lab, mu[0]);
-        if (d > best_d1) {
-            best_d1 = d;
-            mu[1] = s.lab;
-        }
-    }
-    if (best_d1 < 0.08f) {
-        return res;  // Not enough color separation
-    }
-
-    // Component 2: sample farthest from min(dist(mu[0]), dist(mu[1]))
-    float best_d2 = -1.0f;
-    mu[2] = OklabColor{0.5f * (mu[0].L + mu[1].L), 0.5f * (mu[0].a + mu[1].a), 0.5f * (mu[0].b + mu[1].b)};
-    for (const auto& s : samples) {
-        const float d = std::min(oklabDeltaE(s.lab, mu[0]), oklabDeltaE(s.lab, mu[1]));
-        if (d > best_d2) {
-            best_d2 = d;
-            mu[2] = s.lab;
-        }
-    }
-
-    const int active_k = (best_d2 >= 0.07f) ? 3 : 2;
-    if (active_k == 2) {
-        pi = {0.65f, 0.35f, 0.0f};
-    }
-    for (int k = 0; k < active_k; ++k) {
-        var[static_cast<size_t>(k)] = OklabColor{0.02f, 0.01f, 0.01f};
-    }
-
-    // 3. 6-iteration diagonal EM GMM in OKLab
-    const size_t ns = samples.size();
-    std::vector<std::array<float, K>> resp(ns);
-    constexpr float kVarFloor = 2e-4f;
-
-    for (int iter = 0; iter < 6; ++iter) {
-        // E-step
-        for (size_t i = 0; i < ns; ++i) {
-            const OklabColor& x = samples[i].lab;
-            float max_lp = -1e30f;
-            std::array<float, K> lp{};
-            for (int k = 0; k < active_k; ++k) {
-                const auto& m = mu[static_cast<size_t>(k)];
-                const auto& v = var[static_cast<size_t>(k)];
-                const float dL = x.L - m.L;
-                const float da = x.a - m.a;
-                const float db = x.b - m.b;
-                const float log_det = std::log(v.L * v.a * v.b);
-                const float mahal = (dL * dL) / v.L + (da * da) / v.a + (db * db) / v.b;
-                lp[static_cast<size_t>(k)] = std::log(std::max(1e-4f, pi[static_cast<size_t>(k)])) -
-                                             0.5f * (log_det + mahal);
-                max_lp = std::max(max_lp, lp[static_cast<size_t>(k)]);
-            }
-            float sum_exp = 0.0f;
-            for (int k = 0; k < active_k; ++k) {
-                resp[i][static_cast<size_t>(k)] = std::exp(lp[static_cast<size_t>(k)] - max_lp);
-                sum_exp += resp[i][static_cast<size_t>(k)];
-            }
-            const float inv = (sum_exp > 1e-12f) ? (1.0f / sum_exp) : (1.0f / static_cast<float>(active_k));
-            for (int k = 0; k < active_k; ++k) {
-                resp[i][static_cast<size_t>(k)] *= inv;
-            }
-        }
-
-        // M-step
-        for (int k = 0; k < active_k; ++k) {
-            double nk = 0.0, sL = 0.0, sa = 0.0, sb = 0.0;
-            for (size_t i = 0; i < ns; ++i) {
-                const double r = static_cast<double>(resp[i][static_cast<size_t>(k)]);
-                nk += r;
-                sL += r * samples[i].lab.L;
-                sa += r * samples[i].lab.a;
-                sb += r * samples[i].lab.b;
-            }
-            if (nk < 1.0) continue;
-            pi[static_cast<size_t>(k)] = static_cast<float>(nk / static_cast<double>(ns));
-            mu[static_cast<size_t>(k)] = OklabColor{
-                static_cast<float>(sL / nk),
-                static_cast<float>(sa / nk),
-                static_cast<float>(sb / nk)
-            };
-            double vL = 0.0, va = 0.0, vb = 0.0;
-            const auto& m = mu[static_cast<size_t>(k)];
-            for (size_t i = 0; i < ns; ++i) {
-                const double r = static_cast<double>(resp[i][static_cast<size_t>(k)]);
-                const double dL = samples[i].lab.L - m.L;
-                const double da = samples[i].lab.a - m.a;
-                const double db = samples[i].lab.b - m.b;
-                vL += r * dL * dL;
-                va += r * da * da;
-                vb += r * db * db;
-            }
-            var[static_cast<size_t>(k)] = OklabColor{
-                std::max(kVarFloor, static_cast<float>(vL / nk)),
-                std::max(kVarFloor, static_cast<float>(va / nk)),
-                std::max(kVarFloor, static_cast<float>(vb / nk))
-            };
-        }
-    }
-
-    // 4. Identify background cluster (highest outer-ring responsibility) and text cluster
-    //    (highest core responsibility with largest DeltaE_OK from bg).
-    std::array<float, K> outer_mass{};
-    std::array<float, K> core_mass{};
-    for (size_t i = 0; i < ns; ++i) {
-        for (int k = 0; k < active_k; ++k) {
-            if (samples[i].in_core) core_mass[static_cast<size_t>(k)] += resp[i][static_cast<size_t>(k)];
-            else outer_mass[static_cast<size_t>(k)] += resp[i][static_cast<size_t>(k)];
-        }
-    }
-
-    int bg_k = 0;
-    for (int k = 1; k < active_k; ++k) {
-        if (outer_mass[static_cast<size_t>(k)] > outer_mass[static_cast<size_t>(bg_k)]) {
-            bg_k = k;
-        }
-    }
-
-    int text_k = -1;
-    float best_text_score = -1.0f;
-    for (int k = 0; k < active_k; ++k) {
-        if (k == bg_k) continue;
-        const float de = oklabDeltaE(mu[static_cast<size_t>(k)], mu[static_cast<size_t>(bg_k)]);
-        const float score = de * std::sqrt(std::max(1.0f, core_mass[static_cast<size_t>(k)]));
-        if (score > best_text_score) {
-            best_text_score = score;
-            text_k = k;
-        }
-    }
-    if (text_k < 0 || oklabDeltaE(mu[static_cast<size_t>(text_k)], mu[static_cast<size_t>(bg_k)]) < 0.08f) {
-        return res;
-    }
-
-    int outline_k = -1;
-    if (active_k == 3) {
-        for (int k = 0; k < 3; ++k) {
-            if (k != bg_k && k != text_k) {
-                const float de_bg = oklabDeltaE(mu[static_cast<size_t>(k)], mu[static_cast<size_t>(bg_k)]);
-                const float de_tx = oklabDeltaE(mu[static_cast<size_t>(k)], mu[static_cast<size_t>(text_k)]);
-                if (de_bg >= 0.08f && de_tx >= 0.08f && pi[static_cast<size_t>(k)] >= 0.03f) {
-                    outline_k = k;
-                }
-            }
-        }
-    }
-
-    // 5. Assign full ROI pixels to MAP OKLab cluster (inside core_box for ink_mask).
-    res.ink_mask.assign(static_cast<size_t>(rw) * static_cast<size_t>(rh), 0);
-    int ink_cnt = 0;
-    for (int ly = 0; ly < rh; ++ly) {
-        const int gy = roi_y1 + ly;
-        if (gy < core_y1 || gy >= core_y2) continue;
-        const size_t rgb_row = static_cast<size_t>(gy) * static_cast<size_t>(page_w) * 3ULL;
-        const size_t mrow = static_cast<size_t>(ly) * static_cast<size_t>(rw);
-        for (int lx = 0; lx < rw; ++lx) {
-            const int gx = roi_x1 + lx;
-            if (gx < core_x1 || gx >= core_x2) continue;
-            const uint8_t* px = page_rgb + rgb_row + static_cast<size_t>(gx) * 3ULL;
-            const OklabColor lab = srgbToOklab(px[0], px[1], px[2]);
-
-            int best_c = bg_k;
-            float best_d = oklabDeltaE(lab, mu[static_cast<size_t>(bg_k)]);
-            for (int k = 0; k < active_k; ++k) {
-                if (k == bg_k) continue;
-                const float d = oklabDeltaE(lab, mu[static_cast<size_t>(k)]);
-                if (d < best_d) {
-                    best_d = d;
-                    best_c = k;
-                }
-            }
-            if (best_c == text_k) {
-                res.ink_mask[mrow + static_cast<size_t>(lx)] = 1;
-                ++ink_cnt;
-            }
-        }
-    }
-
-    if (ink_cnt < 8) {
-        return res;
-    }
-
-    res.used_gmm = true;
-    res.bg_rgb = oklabToSrgb(mu[static_cast<size_t>(bg_k)]);
-    res.text_rgb = oklabToSrgb(mu[static_cast<size_t>(text_k)]);
-    if (outline_k >= 0) {
-        res.has_outline_cluster = true;
-        res.outline_rgb = oklabToSrgb(mu[static_cast<size_t>(outline_k)]);
-    }
-    return res;
-}
-
 // =============================================================================
-// #10 — Perona-Malik Anisotropic Diffusion Denoiser
-// =============================================================================
-
-bool denoiseCropPeronaMalikIfNoisy(
-    uint8_t* rgb,
-    int width,
-    int height,
-    float noise_thresh,
-    float K,
-    int iters) {
-    if (!rgb || width < 12 || height < 12 || iters <= 0) {
-        return false;
-    }
-
-    const size_t n = static_cast<size_t>(width) * static_cast<size_t>(height);
-    std::vector<uint8_t> luma(n);
-    std::array<uint32_t, 256> hist{};
-    for (size_t i = 0; i < n; ++i) {
-        const uint8_t y = rgbToLuma(rgb[i * 3ULL], rgb[i * 3ULL + 1], rgb[i * 3ULL + 2]);
-        luma[i] = y;
-        ++hist[y];
-    }
-    const int bg_med = static_cast<int>(medianHist256(hist, static_cast<uint32_t>(n)));
-
-    // Estimate background noise stddev using flat background pixels within +-35 of median luma
-    // (2D discrete Laplacian residual ignores smooth gradients and measures JPEG ringing/grain).
-    double sum_sq = 0.0;
-    int bg_cnt = 0;
-    for (int y = 1; y + 1 < height; ++y) {
-        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(width);
-        for (int x = 1; x + 1 < width; ++x) {
-            const size_t idx = row + static_cast<size_t>(x);
-            const int c = static_cast<int>(luma[idx]);
-            if (std::abs(c - bg_med) > 35) continue;
-            const int n_v = static_cast<int>(luma[idx - static_cast<size_t>(width)]);
-            const int s_v = static_cast<int>(luma[idx + static_cast<size_t>(width)]);
-            const int w_v = static_cast<int>(luma[idx - 1]);
-            const int e_v = static_cast<int>(luma[idx + 1]);
-            if (std::abs(n_v - bg_med) > 35 || std::abs(s_v - bg_med) > 35 ||
-                std::abs(w_v - bg_med) > 35 || std::abs(e_v - bg_med) > 35) {
-                continue;
-            }
-            const double lap = static_cast<double>(c) - 0.25 * static_cast<double>(n_v + s_v + w_v + e_v);
-            sum_sq += lap * lap;
-            ++bg_cnt;
-        }
-    }
-
-    if (bg_cnt < 16) return false;
-    // Laplacian residual std scales by sqrt(1.25) relative to white noise sigma.
-    const float noise_std = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(bg_cnt)) / 1.118034);
-    if (noise_std < noise_thresh) {
-        return false;  // Clean digital scan -> 0 ms diffusion overhead!
-    }
-
-    // 3-iteration 4-neighbor Perona-Malik PDE per RGB channel:
-    //   I^{t+1} = I^t + lambda * sum_d g(|grad_d|) * grad_d, g(s) = 1 / (1 + (s/K)^2)
-    const float inv_K2 = 1.0f / std::max(1.0f, K * K);
-    constexpr float kLambda = 0.20f;
-
-    std::vector<float> cur(n);
-    std::vector<float> nxt(n);
-
-    for (int ch = 0; ch < 3; ++ch) {
-        for (size_t i = 0; i < n; ++i) {
-            cur[i] = static_cast<float>(rgb[i * 3ULL + static_cast<size_t>(ch)]);
-        }
-
-        for (int it = 0; it < iters; ++it) {
-            nxt = cur;
-            for (int y = 1; y + 1 < height; ++y) {
-                const size_t row = static_cast<size_t>(y) * static_cast<size_t>(width);
-                for (int x = 1; x + 1 < width; ++x) {
-                    const size_t idx = row + static_cast<size_t>(x);
-                    const float c = cur[idx];
-                    const float dn = cur[idx - static_cast<size_t>(width)] - c;
-                    const float ds = cur[idx + static_cast<size_t>(width)] - c;
-                    const float dw = cur[idx - 1] - c;
-                    const float de = cur[idx + 1] - c;
-
-                    const float gn = 1.0f / (1.0f + dn * dn * inv_K2);
-                    const float gs = 1.0f / (1.0f + ds * ds * inv_K2);
-                    const float gw = 1.0f / (1.0f + dw * dw * inv_K2);
-                    const float ge = 1.0f / (1.0f + de * de * inv_K2);
-
-                    nxt[idx] = c + kLambda * (gn * dn + gs * ds + gw * dw + ge * de);
-                }
-            }
-            cur.swap(nxt);
-        }
-
-        for (size_t i = 0; i < n; ++i) {
-            rgb[i * 3ULL + static_cast<size_t>(ch)] =
-                static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(cur[i])), 0, 255));
-        }
-    }
-
-    return true;
-}
-
-// =============================================================================
-// #11 — Stroke Width Transform (SWT) Opt-In Furigana Masking
+// #11 Ã¢â‚¬â€ Stroke Width Transform (SWT) Opt-In Furigana Masking
 // =============================================================================
 
 int maskFuriganaSwtInCrop(
@@ -1121,7 +737,7 @@ int maskFuriganaSwtInCrop(
 }
 
 // =============================================================================
-// #17 — Compact Japanese Visual Confusable Markov Prior
+// #17 Ã¢â‚¬â€ Compact Japanese Visual Confusable Markov Prior
 // =============================================================================
 
 float jaConfusableTransitionBonus(
@@ -1132,7 +748,7 @@ float jaConfusableTransitionBonus(
     const uint32_t prev = firstUtf8Codepoint(prev_tok);
     const ScriptKind pk = classifyCp(prev);
 
-    // Pair 1: ー (0x30FC, Katakana prolonged mark) vs 一 (0x4E00, Kanji ichi)
+    // Pair 1: Ã£Æ’Â¼ (0x30FC, Katakana prolonged mark) vs Ã¤Â¸â‚¬ (0x4E00, Kanji ichi)
     if (cur == 0x30FC) {
         if (pk == ScriptKind::Katakana || pk == ScriptKind::Hiragana || pk == ScriptKind::Prolonged) return +0.45f;
         if (pk == ScriptKind::Kanji) return -0.25f;
@@ -1144,7 +760,7 @@ float jaConfusableTransitionBonus(
         return 0.0f;
     }
 
-    // Pair 2: ロ/カ/エ (Katakana: 0x30ED, 0x30AB, 0x30A8) vs 口/力/工 (Kanji: 0x53E3, 0x529B, 0x5DE5)
+    // Pair 2: Ã£Æ’Â­/Ã£â€šÂ«/Ã£â€šÂ¨ (Katakana: 0x30ED, 0x30AB, 0x30A8) vs Ã¥ÂÂ£/Ã¥Å â€º/Ã¥Â·Â¥ (Kanji: 0x53E3, 0x529B, 0x5DE5)
     if (cur == 0x30ED || cur == 0x30AB || cur == 0x30A8) {
         if (pk == ScriptKind::Katakana || pk == ScriptKind::Prolonged) return +0.45f;
         if (pk == ScriptKind::Kanji) return -0.35f;
@@ -1156,9 +772,9 @@ float jaConfusableTransitionBonus(
         return 0.0f;
     }
 
-    // Pair 3: ソ (0x30BD) / ン (0x30F3) and シ (0x30B7) / ツ (0x30C4)
+    // Pair 3: Ã£â€šÂ½ (0x30BD) / Ã£Æ’Â³ (0x30F3) and Ã£â€šÂ· (0x30B7) / Ã£Æ’â€ž (0x30C4)
     if (cur == 0x30F3) {
-        // ン cannot start a Japanese Katakana word (prev is empty/Other/punct)
+        // Ã£Æ’Â³ cannot start a Japanese Katakana word (prev is empty/Other/punct)
         if (pk == ScriptKind::Other) return -0.40f;
         if (pk == ScriptKind::Katakana) return +0.20f;
         return 0.0f;
@@ -1183,7 +799,7 @@ float jaConfusableSequenceBonus(const std::vector<std::string_view>& tokens) noe
 
         bonus += jaConfusableTransitionBonus(prev, cur);
 
-        // Right-hand lookahead for word-initial confusables (e.g. ロボット vs 口ボット)
+        // Right-hand lookahead for word-initial confusables (e.g. Ã£Æ’Â­Ã£Æ’Å“Ã£Æ’Æ’Ã£Æ’Ë† vs Ã¥ÂÂ£Ã£Æ’Å“Ã£Æ’Æ’Ã£Æ’Ë†)
         const uint32_t cp = firstUtf8Codepoint(cur);
         const ScriptKind nk = classifyCp(firstUtf8Codepoint(next));
         if (cp == 0x30ED || cp == 0x30AB || cp == 0x30A8) {

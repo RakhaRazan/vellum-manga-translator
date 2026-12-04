@@ -708,6 +708,8 @@ export default function App() {
   );
 
   const {
+    isPaused,
+    handleTogglePauseBatch,
     runSingleStageOnPage,
     runStagesForPages,
     handleCancelBatch,
@@ -1662,19 +1664,16 @@ export default function App() {
         } catch {
           // ignore localStorage errors
         }
+        const activePid = projectCacheIdRef.current;
+        const payload =
+          activePid && String(activePid).startsWith('qproj_')
+            ? { ...snapshot, project_id: activePid }
+            : snapshot;
         fetch(`${apiBaseUrl}/api/projects_cache/autosave`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(snapshot),
+          body: JSON.stringify(payload),
         }).catch(() => {});
-        const activePid = projectCacheIdRef.current;
-        if (activePid && String(activePid).startsWith('qproj_')) {
-          fetch(`${apiBaseUrl}/api/projects_cache/autosave`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...snapshot, project_id: activePid }),
-          }).catch(() => {});
-        }
       } catch {
         // ignore serialization errors
       }
@@ -2313,6 +2312,8 @@ export default function App() {
         profilesVersion={profilesVersion}
         onProfilesChanged={() => setProfilesVersion((v) => v + 1)}
         isProcessing={isAnyProcessing || isQueueRunning}
+        isPaused={isPaused}
+        onTogglePause={handleTogglePauseBatch}
         isStopping={isStopping}
         isWorkspaceUnlocked={isWorkspaceUnlocked}
         skipCompleted={skipCompleted}
@@ -2921,6 +2922,8 @@ export default function App() {
               setShareSeriesContinuity={setQueueShareContinuity}
               activeProjectId={projectCacheIdRef.current}
               isQueueRunning={isQueueRunning}
+              isPaused={isPaused}
+              onTogglePause={handleTogglePauseBatch}
               onStartQueue={handleStartBatchQueue}
               onStopQueue={handleStopBatchQueue}
               onEditItem={handleOpenQueueItemInEditor}

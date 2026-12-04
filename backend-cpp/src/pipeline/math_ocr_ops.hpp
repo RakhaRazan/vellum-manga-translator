@@ -81,45 +81,6 @@ struct OklabColor {
 OklabColor srgbToOklab(uint8_t r, uint8_t g, uint8_t b) noexcept;
 float oklabDeltaE(const OklabColor& c1, const OklabColor& c2) noexcept;
 
-struct OklabGmmResult {
-    bool used_gmm = false;               // True if ROI had sufficient chroma variance for OKLab GMM
-    std::vector<uint8_t> ink_mask;       // width * height (1 = text ink, 0 = bg/outline)
-    std::array<uint8_t, 3> text_rgb{0, 0, 0};
-    std::array<uint8_t, 3> bg_rgb{255, 255, 255};
-    bool has_outline_cluster = false;
-    std::array<uint8_t, 3> outline_rgb{255, 255, 255};
-};
-
-/// Run 6-iteration 2-3 component diagonal EM GMM in perceptual OKLab space on a colored
-/// bubble ROI. Returns `used_gmm = false` immediately on standard B&W manga bubbles.
-OklabGmmResult segmentColorBubbleOklabGmm(
-    const uint8_t* page_rgb,
-    int page_w,
-    int page_h,
-    int roi_x1,
-    int roi_y1,
-    int roi_x2,
-    int roi_y2,
-    int core_x1,
-    int core_y1,
-    int core_x2,
-    int core_y2);
-
-// -----------------------------------------------------------------------------
-// #10 — Perona-Malik Anisotropic Diffusion Denoiser
-// -----------------------------------------------------------------------------
-
-/// Estimate background noise stddev; if above `noise_thresh`, apply `iters` iterations
-/// of discrete Perona-Malik anisotropic diffusion (g(s) = 1 / (1 + (s / K)^2), K = 18)
-/// in-place on `rgb`. Returns true if diffusion was applied (0 ms on clean digital scans).
-bool denoiseCropPeronaMalikIfNoisy(
-    uint8_t* rgb,
-    int width,
-    int height,
-    float noise_thresh = 8.5f,
-    float K = 18.0f,
-    int iters = 3);
-
 // -----------------------------------------------------------------------------
 // #11 — Stroke Width Transform (SWT) Opt-In Furigana Masking
 // -----------------------------------------------------------------------------

@@ -962,6 +962,14 @@ TypographyStyle analyzeBlockTypography(
                         OutlineStyle ol;
                         ol.color = ring_colors[0];
                         ol.width = best_r;
+                        // Enforce contrast between text_color and outline.color:
+                        // when text_color is bright (luma > 180), force outline.color to dark
+                        // [15, 15, 15] instead of white-on-white.
+                        const uint8_t text_luma = rgbToLuma(out.text_color[0], out.text_color[1], out.text_color[2]);
+                        const uint8_t outline_luma = rgbToLuma(ol.color[0], ol.color[1], ol.color[2]);
+                        if (text_luma > 180 && outline_luma > 140) {
+                            ol.color = {15, 15, 15};
+                        }
                         out.outline = ol;
                     }
                 }
@@ -994,17 +1002,8 @@ TypographyStyle analyzeBlockTypographyFromBox(
     const int oh = otsu_rect.height();
     const size_t ototal = static_cast<size_t>(ow) * static_cast<size_t>(oh);
 
-    // #9: Perceptual OKLab + 2-3 Component EM GMM for colored Manhwa/Webtoon bubbles
-    // (separates colored text & outlines even with near-identical grayscale luma).
     std::vector<uint8_t> ink_mask;
-    const auto gmm_res = mangaflow::pipeline::math_ocr::segmentColorBubbleOklabGmm(
-        rgb_data, page_w, page_h,
-        otsu_rect.x1, otsu_rect.y1, otsu_rect.x2, otsu_rect.y2,
-        core_box.x1, core_box.y1, core_box.x2, core_box.y2);
-
-    if (gmm_res.used_gmm && gmm_res.ink_mask.size() == ototal) {
-        ink_mask = gmm_res.ink_mask;
-    } else {
+    {
         std::vector<uint8_t> gray(ototal, 0);
         for (int oy = 0; oy < oh; ++oy) {
             const int gy = otsu_rect.y1 + oy;

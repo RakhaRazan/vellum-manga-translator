@@ -7,6 +7,7 @@ import {
   Palette,
   Server,
   Sliders,
+  Sparkles,
   Sun,
   Type,
 } from 'lucide-react';
@@ -16,6 +17,7 @@ export { formatExecutionProvider };
 
 export const TABS = [
   { id: 'appearance', label: 'Appearance', icon: Palette, desc: 'Theme, accent & density' },
+  { id: 'presets', label: 'Presets', icon: Sparkles, desc: 'Quick comic profiles' },
   { id: 'pipeline', label: 'Pipeline', icon: Sliders, desc: 'GPU/CPU, detect & LaMa' },
   { id: 'providers', label: 'Providers', icon: Server, desc: 'LLM endpoints & keys' },
   { id: 'translation', label: 'Translation', icon: Languages, desc: 'Model, sampling & glossary' },
@@ -57,10 +59,10 @@ export const THEME_CARDS = [
 ];
 
 export const ACCENT_PRESETS = [
-  { id: 'amber', label: 'Amber', darkHex: '#E59A3C', lightHex: '#C97A16', desc: 'Warm studio amber' },
-  { id: 'teal', label: 'Teal', darkHex: '#14B8A6', lightHex: '#0D9488', desc: 'Crisp cyan-teal' },
-  { id: 'crimson', label: 'Crimson', darkHex: '#E11D48', lightHex: '#BE123C', desc: 'Bold manga crimson' },
-  { id: 'slate', label: 'Slate', darkHex: '#5B9BD5', lightHex: '#3B76B0', desc: 'Cool slate blue' },
+  { id: 'amber', label: 'Orange', darkHex: '#E59A3C', lightHex: '#C97A16', desc: 'Warm studio orange' },
+  { id: 'teal', label: 'Green', darkHex: '#14B8A6', lightHex: '#0D9488', desc: 'Crisp studio green' },
+  { id: 'crimson', label: 'Red', darkHex: '#E11D48', lightHex: '#BE123C', desc: 'Bold studio red' },
+  { id: 'slate', label: 'Blue', darkHex: '#5B9BD5', lightHex: '#3B76B0', desc: 'Cool studio blue' },
 ];
 
 export const DENSITY_OPTIONS = [
@@ -99,9 +101,9 @@ export const REASONING_LEVELS = [
 ];
 
 export const SOURCE_LANGUAGE_OPTIONS = [
-  { code: 'ja', label: 'Japanese (Manga · JA)' },
-  { code: 'ko', label: 'Korean (Manhwa · KO)' },
-  { code: 'zh', label: 'Chinese (Manhua · ZH)' },
+  { code: 'ja', label: 'Japanese' },
+  { code: 'ko', label: 'Korean' },
+  { code: 'zh', label: 'Chinese' },
 ];
 
 export const INSTRUCTION_PRESETS = [

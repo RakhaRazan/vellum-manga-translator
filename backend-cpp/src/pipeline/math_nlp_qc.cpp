@@ -174,7 +174,7 @@ bool invert3x3(const double M[3][3], double inv[3][3]) noexcept {
 }  // namespace
 
 // =============================================================================
-// #5 — Aho-Corasick + Fuzzy Levenshtein Active Page Glossary
+// #5 Ã¢â‚¬â€ Aho-Corasick + Fuzzy Levenshtein Active Page Glossary
 // =============================================================================
 
 std::vector<std::pair<std::string, std::string>> matchActivePageGlossary(
@@ -317,7 +317,7 @@ std::vector<std::pair<std::string, std::string>> matchActivePageGlossary(
 }
 
 // =============================================================================
-// #5 — Okapi BM25 Chapter Memory Retrieval
+// #5 Ã¢â‚¬â€ Okapi BM25 Chapter Memory Retrieval
 // =============================================================================
 
 std::vector<std::string> retrieveTopBm25Chunks(
@@ -388,7 +388,7 @@ std::vector<std::string> retrieveTopBm25Chunks(
 }
 
 // =============================================================================
-// #7 — Shannon Entropy Blank-Page Guard + 64-Bit 2D DCT pHash & LRU Cache
+// #7 Ã¢â‚¬â€ Shannon Entropy Blank-Page Guard + 64-Bit 2D DCT pHash & LRU Cache
 // =============================================================================
 
 float computeBlankPageEntropy(
@@ -557,7 +557,7 @@ void PHashLruCache::clear() {
 }
 
 // =============================================================================
-// #13 — Decoder Logit Shannon Entropy + Translation Mahalanobis Distance QC
+// #13 Ã¢â‚¬â€ Decoder Logit Shannon Entropy + Translation Mahalanobis Distance QC
 // =============================================================================
 
 float computeLogitEntropyBits(const float* logits, size_t vocab_size) noexcept {
@@ -590,126 +590,6 @@ float computeLogitEntropyBits(const float* logits, size_t vocab_size) noexcept {
         }
     }
     return static_cast<float>(entropy);
-}
-
-std::vector<std::string> detectTranslationAnomaliesMahalanobis(
-    const std::vector<TranslationQcPair>& pairs,
-    float mahalanobis_thresh) {
-    std::vector<std::string> anomalies;
-    if (pairs.empty()) return anomalies;
-
-    auto extractFeatures = [](const std::string& src, const std::string& trans) -> std::array<double, 3> {
-        const auto s_cps = decodeUtf8(src);
-        const auto t_cps = decodeUtf8(trans);
-
-        const double len_ratio = std::log(static_cast<double>(t_cps.size() + 1) /
-                                          static_cast<double>(s_cps.size() + 1));
-
-        auto countPunct = [](const std::vector<uint32_t>& cps) -> std::pair<int, int> {
-            int q = 0, ex = 0;
-            for (uint32_t cp : cps) {
-                if (cp == '?' || cp == 0xFF1F) ++q;
-                if (cp == '!' || cp == 0xFF01) ++ex;
-            }
-            return {q, ex};
-        };
-        const auto [sq, sex] = countPunct(s_cps);
-        const auto [tq, tex] = countPunct(t_cps);
-        const double punct_mismatch =
-            ((sq > 0) != (tq > 0) ? 1.0 : 0.0) +
-            ((sex > 0) != (tex > 0) ? 0.5 : 0.0);
-
-        auto extractDigits = [](const std::vector<uint32_t>& cps) -> std::string {
-            std::string d;
-            for (uint32_t cp : cps) {
-                if (cp >= '0' && cp <= '9') d.push_back(static_cast<char>(cp));
-                else if (cp >= 0xFF10 && cp <= 0xFF19) d.push_back(static_cast<char>('0' + (cp - 0xFF10)));
-            }
-            return d;
-        };
-        const std::string sd = extractDigits(s_cps);
-        const std::string td = extractDigits(t_cps);
-        const double digit_mismatch = (!sd.empty() && sd != td) ? 1.0 : 0.0;
-
-        return {len_ratio, punct_mismatch, digit_mismatch};
-    };
-
-    std::vector<std::array<double, 3>> feats;
-    feats.reserve(pairs.size());
-    for (const auto& p : pairs) {
-        feats.push_back(extractFeatures(p.source_text, p.translated_text));
-    }
-
-    // Robust cross-lingual manga baseline priors (handles small-N pages without degeneracy)
-    double mu[3] = {0.45, 0.0, 0.0};
-    double cov[3][3] = {
-        {0.55 * 0.55, 0.0, 0.0},
-        {0.0, 0.45 * 0.45, 0.0},
-        {0.0, 0.0, 0.30 * 0.30}
-    };
-
-    if (feats.size() >= 6) {
-        double emp_mu[3] = {0.0, 0.0, 0.0};
-        for (const auto& f : feats) {
-            for (int k = 0; k < 3; ++k) emp_mu[k] += f[static_cast<size_t>(k)];
-        }
-        const double inv_n = 1.0 / static_cast<double>(feats.size());
-        for (int k = 0; k < 3; ++k) emp_mu[k] *= inv_n;
-
-        double emp_cov[3][3]{};
-        for (const auto& f : feats) {
-            for (int r = 0; r < 3; ++r) {
-                for (int c = 0; c < 3; ++c) {
-                    emp_cov[r][c] += (f[static_cast<size_t>(r)] - emp_mu[r]) *
-                                     (f[static_cast<size_t>(c)] - emp_mu[c]);
-                }
-            }
-        }
-        for (int r = 0; r < 3; ++r) {
-            for (int c = 0; c < 3; ++c) {
-                emp_cov[r][c] *= inv_n;
-            }
-        }
-
-        // Shrinkage blend (50% empirical + 50% prior) for numerical stability
-        for (int k = 0; k < 3; ++k) {
-            mu[k] = 0.5 * emp_mu[k] + 0.5 * mu[k];
-        }
-        for (int r = 0; r < 3; ++r) {
-            for (int c = 0; c < 3; ++c) {
-                cov[r][c] = 0.5 * emp_cov[r][c] + 0.5 * cov[r][c];
-            }
-        }
-    }
-
-    double inv_cov[3][3]{};
-    if (!invert3x3(cov, inv_cov)) {
-        return anomalies;
-    }
-
-    for (size_t i = 0; i < pairs.size(); ++i) {
-        if (pairs[i].source_text.empty()) continue;
-        // Exempt very short interjection bubbles (<= 2 codepoints, e.g. "あ" -> "Huh?!")
-        // from punct_mismatch / Mahalanobis outlier false positives.
-        if (decodeUtf8(pairs[i].source_text).size() <= 2) continue;
-        double d[3] = {
-            feats[i][0] - mu[0],
-            feats[i][1] - mu[1],
-            feats[i][2] - mu[2]
-        };
-        double dist2 = 0.0;
-        for (int r = 0; r < 3; ++r) {
-            for (int c = 0; c < 3; ++c) {
-                dist2 += d[r] * inv_cov[r][c] * d[c];
-            }
-        }
-        const float dm = static_cast<float>(std::sqrt(std::max(0.0, dist2)));
-        if (dm > mahalanobis_thresh) {
-            anomalies.push_back(pairs[i].id);
-        }
-    }
-
-    return anomalies;
 }
 
 }  // namespace mangaflow::pipeline::math_nlp

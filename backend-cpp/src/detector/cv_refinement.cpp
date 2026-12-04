@@ -244,11 +244,17 @@ void dilateL2Binary(
 
 // 4-connected interior hole flood-fill on a binary mask (0 or 1).
 // If `restrict_rect` is non-empty, only holes inside `restrict_rect` (in local coordinates) are filled.
+// If any `close_*` edge flag is true (e.g., ROI touches a page/panel boundary), that edge is
+// treated as a closed wall rather than an exterior leak seed so cut-to-frame balloons stay closed.
 void fillInteriorHoles4(
     std::vector<uint8_t>& mask,
     int w,
     int h,
-    const RectI* restrict_local_rect = nullptr) {
+    const RectI* restrict_local_rect = nullptr,
+    bool close_top = false,
+    bool close_bottom = false,
+    bool close_left = false,
+    bool close_right = false) {
     if (w <= 2 || h <= 2) return;
     const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
     if (mask.size() < total) return;
@@ -266,12 +272,12 @@ void fillInteriorHoles4(
     };
 
     for (int x = 0; x < w; ++x) {
-        pushIfZero(x, 0);
-        pushIfZero(x, h - 1);
+        if (!close_top) pushIfZero(x, 0);
+        if (!close_bottom) pushIfZero(x, h - 1);
     }
     for (int y = 1; y < h - 1; ++y) {
-        pushIfZero(0, y);
-        pushIfZero(w - 1, y);
+        if (!close_left) pushIfZero(0, y);
+        if (!close_right) pushIfZero(w - 1, y);
     }
 
     size_t head = 0;
@@ -758,11 +764,17 @@ std::vector<uint8_t> refineTextMasks(
 
         // ---------------------------------------------------------------------
         // Stage 2: Solid Block Mask
-        // L_infinity morphological closing (radius `reach`) + 4-connected interior hole flood-fill.
+        // L_infinity morphological closing (radius `reach`) + 4-connected interior hole flood-fill
+        // with page-edge closure so corner-clipped balloons do not leak out of frame boundaries.
         // ---------------------------------------------------------------------
         std::vector<uint8_t> block_mask;
         closeLInfBinary(stage1_mask, block_mask, lw, lh, reach);
-        fillInteriorHoles4(block_mask, lw, lh, nullptr);
+        fillInteriorHoles4(
+            block_mask, lw, lh, nullptr,
+            /*close_top=*/(lined_rect.y1 <= 0),
+            /*close_bottom=*/(lined_rect.y2 >= page_h),
+            /*close_left=*/(lined_rect.x1 <= 0),
+            /*close_right=*/(lined_rect.x2 >= page_w));
 
         // Compute tight bounding box of block_mask in page coordinates.
         int bm_x1 = lined_rect.x2;

@@ -131,7 +131,7 @@ export default function StorageAboutTab({ ctx }) {
         <div className="flex items-center gap-2">
           <span className="text-xs font-semibold text-studio-text">Vellum</span>
           <span className="px-1.5 py-0.5 rounded bg-studio-accent/15 text-studio-accent font-mono text-[10px] font-semibold">
-            v3.0.0
+            v3.1.0
           </span>
         </div>
         <span className="text-[11px] font-mono text-studio-text-muted">

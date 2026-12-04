@@ -155,7 +155,7 @@ inline double tpsKernel(double r2) noexcept {
 }  // namespace
 
 // =============================================================================
-// #1 — O(N) Integral-Image Guided Image Filter
+// #1 Ã¢â‚¬â€ O(N) Integral-Image Guided Image Filter
 // =============================================================================
 void applyGuidedFilter(
     const float* guide_I,
@@ -216,7 +216,7 @@ void applyGuidedFilter(
 }
 
 // =============================================================================
-// #2 — Radon/Hough Gutter Panel Detection
+// #2 Ã¢â‚¬â€ Radon/Hough Gutter Panel Detection
 // =============================================================================
 std::vector<PanelDetection> detectPanelsRadonHough(
     const uint8_t* rgbData,
@@ -520,7 +520,7 @@ std::vector<PanelDetection> detectPanelsRadonHough(
 }
 
 // =============================================================================
-// #2 — Exact Bitmask DP Reading Order (Minimum Feedback Arc Set, N <= 12)
+// #2 Ã¢â‚¬â€ Exact Bitmask DP Reading Order (Minimum Feedback Arc Set, N <= 12)
 // =============================================================================
 std::vector<size_t> solveReadingOrderBitmaskDP(
     size_t n,
@@ -591,7 +591,7 @@ std::vector<size_t> solveReadingOrderBitmaskDP(
 }
 
 // =============================================================================
-// #8 — 1D DP Minimum-Energy Seam Webtoon Tiling
+// #8 Ã¢â‚¬â€ 1D DP Minimum-Energy Seam Webtoon Tiling
 // =============================================================================
 std::vector<int> computeWebtoonSeamSplits(
     const uint8_t* rgbData,
@@ -716,189 +716,7 @@ std::vector<int> computeWebtoonSeamSplits(
 }
 
 // =============================================================================
-// #15 — Discrete Curvature + Ray-Casting Speaker Clustering
-// =============================================================================
-void clusterSpeakersByTailRays(
-    std::vector<BubbleDetection>& detections,
-    const std::vector<PanelDetection>& panels) {
-    const size_t n = detections.size();
-    if (n == 0) return;
-
-    for (auto& d : detections) {
-        d.speaker_cluster_id = -1;
-    }
-
-    std::unordered_map<int, BBox> panel_boxes;
-    for (const auto& p : panels) {
-        panel_boxes[p.id] = p.bbox;
-    }
-
-    struct TailRay {
-        bool valid = false;
-        Point2f origin;
-        Point2f dir;  // Unit outward bisector
-    };
-
-    std::vector<TailRay> rays(n);
-    constexpr float kMaxTailAngleRad = 45.0f * kDegToRad;
-
-    for (size_t i = 0; i < n; ++i) {
-        const auto& d = detections[i];
-        if (!is_dialogue_class(d.class_id)) continue;
-
-        const auto& poly = !d.room_polygon.empty() ? d.room_polygon : d.mask.polygon;
-        const size_t m = poly.size();
-        if (m < 4) continue;
-
-        float cx = 0.0f, cy = 0.0f;
-        for (const auto& pt : poly) {
-            cx += pt.x;
-            cy += pt.y;
-        }
-        cx /= static_cast<float>(m);
-        cy /= static_cast<float>(m);
-
-        float best_angle = kMaxTailAngleRad;
-        TailRay best_ray;
-
-        for (size_t k = 0; k < m; ++k) {
-            const Point2f& prev = poly[(k + m - 1) % m];
-            const Point2f& cur = poly[k];
-            const Point2f& next = poly[(k + 1) % m];
-
-            const float ux = prev.x - cur.x;
-            const float uy = prev.y - cur.y;
-            const float wx = next.x - cur.x;
-            const float wy = next.y - cur.y;
-            const float lu = std::hypot(ux, uy);
-            const float lw = std::hypot(wx, wy);
-            if (lu < 3.0f || lw < 3.0f) continue;
-
-            const float nux = ux / lu;
-            const float nuy = uy / lu;
-            const float nwx = wx / lw;
-            const float nwy = wy / lw;
-
-            const float dot = std::clamp(nux * nwx + nuy * nwy, -1.0f, 1.0f);
-            const float theta = std::acos(dot);
-            if (theta >= best_angle) continue;
-
-            // Outward bisector points opposite to (nu + nw).
-            const float bx = -(nux + nwx);
-            const float by = -(nuy + nwy);
-            const float lb = std::hypot(bx, by);
-            if (lb < 1e-4f) continue;
-
-            const float dir_x = bx / lb;
-            const float dir_y = by / lb;
-
-            // Verify tip protrudes outward away from bubble centroid.
-            const float vx = cur.x - cx;
-            const float vy = cur.y - cy;
-            if ((dir_x * vx + dir_y * vy) <= 0.0f) continue;
-
-            const float d_cur = std::hypot(vx, vy);
-            const float d_prev = std::hypot(prev.x - cx, prev.y - cy);
-            const float d_next = std::hypot(next.x - cx, next.y - cy);
-            if (d_cur <= 0.5f * (d_prev + d_next)) continue;
-
-            best_angle = theta;
-            best_ray = TailRay{true, cur, Point2f{dir_x, dir_y}};
-        }
-
-        rays[i] = best_ray;
-    }
-
-    // Group dialogue detections by panel_id and cluster via Union-Find.
-    DisjointSet dsu(n);
-
-    for (size_t i = 0; i < n; ++i) {
-        if (!is_dialogue_class(detections[i].class_id)) continue;
-        const int pid = detections[i].panel_id;
-
-        float panel_diag = 400.0f;
-        BBox panel_box{0.0f, 0.0f, 1e6f, 1e6f};
-        if (auto it = panel_boxes.find(pid); it != panel_boxes.end()) {
-            panel_box = it->second;
-            panel_diag = std::max(80.0f, std::hypot(panel_box.width(), panel_box.height()));
-        }
-        const float prox_radius = std::clamp(0.18f * panel_diag, 40.0f, 220.0f);
-        const float max_ray_t = 0.85f * panel_diag;
-
-        for (size_t j = i + 1; j < n; ++j) {
-            if (!is_dialogue_class(detections[j].class_id)) continue;
-            if (detections[j].panel_id != pid) continue;
-
-            // 1. Conjoined-neck check: nearly touching/overlapping bboxes in same panel.
-            const BBox& a = detections[i].bbox;
-            const BBox& b = detections[j].bbox;
-            const float gap_x = std::max(0.0f, std::max(a.x1, b.x1) - std::min(a.x2, b.x2));
-            const float gap_y = std::max(0.0f, std::max(a.y1, b.y1) - std::min(a.y2, b.y2));
-            const float gap = std::hypot(gap_x, gap_y);
-            const float min_diag = std::min(std::hypot(a.width(), a.height()),
-                                            std::hypot(b.width(), b.height()));
-            if (gap <= 0.10f * min_diag) {
-                dsu.unite(static_cast<int>(i), static_cast<int>(j));
-                continue;
-            }
-
-            // 2. Ray-ray convergence inside the same panel.
-            if (rays[i].valid && rays[j].valid) {
-                const Point2f& o1 = rays[i].origin;
-                const Point2f& d1 = rays[i].dir;
-                const Point2f& o2 = rays[j].origin;
-                const Point2f& d2 = rays[j].dir;
-
-                const float rx = o2.x - o1.x;
-                const float ry = o2.y - o1.y;
-                const float det = d1.x * (-d2.y) - d1.y * (-d2.x);  // d1 x (-d2)
-                if (std::abs(det) > 0.08f) {
-                    const float t1 = (rx * (-d2.y) - ry * (-d2.x)) / det;
-                    const float t2 = (d1.x * ry - d1.y * rx) / det;
-                    if (t1 > 0.0f && t2 > 0.0f && t1 <= max_ray_t && t2 <= max_ray_t) {
-                        const float px = 0.5f * ((o1.x + t1 * d1.x) + (o2.x + t2 * d2.x));
-                        const float py = 0.5f * ((o1.y + t1 * d1.y) + (o2.y + t2 * d2.y));
-                        const float margin = 0.10f * panel_diag;
-                        if (px >= panel_box.x1 - margin && px <= panel_box.x2 + margin &&
-                            py >= panel_box.y1 - margin && py <= panel_box.y2 + margin) {
-                            const float dist_rays = std::hypot(
-                                (o1.x + t1 * d1.x) - (o2.x + t2 * d2.x),
-                                (o1.y + t1 * d1.y) - (o2.y + t2 * d2.y));
-                            if (dist_rays <= prox_radius) {
-                                dsu.unite(static_cast<int>(i), static_cast<int>(j));
-                            }
-                        }
-                    }
-                } else {
-                    // Nearly parallel converging tails close together
-                    const float origin_dist = std::hypot(rx, ry);
-                    const float dir_dot = d1.x * d2.x + d1.y * d2.y;
-                    if (origin_dist <= prox_radius && dir_dot > 0.7f) {
-                        dsu.unite(static_cast<int>(i), static_cast<int>(j));
-                    }
-                }
-            }
-        }
-    }
-
-    // Assign compact cluster IDs 0, 1, 2, ... in detection order.
-    std::unordered_map<int, int> root_to_cluster;
-    int next_cluster = 0;
-    for (size_t i = 0; i < n; ++i) {
-        if (!is_dialogue_class(detections[i].class_id)) continue;
-        const int root = dsu.find(static_cast<int>(i));
-        auto it = root_to_cluster.find(root);
-        if (it == root_to_cluster.end()) {
-            root_to_cluster[root] = next_cluster;
-            detections[i].speaker_cluster_id = next_cluster++;
-        } else {
-            detections[i].speaker_cluster_id = it->second;
-        }
-    }
-}
-
-// =============================================================================
-// #16 — Anisotropic DBSCAN + Bresenham Line-of-Sight Barrier
+// #16 Ã¢â‚¬â€ Anisotropic DBSCAN + Bresenham Line-of-Sight Barrier
 // =============================================================================
 bool hasBresenhamInkBarrier(
     const uint8_t* rgbData,
@@ -1115,7 +933,7 @@ void mergeFragmentedTextRegionsDBSCAN(
 }
 
 // =============================================================================
-// #18 — Opt-In RANSAC + 3x3 Homography Deskew & Lightweight TPS Spine Dewarp
+// #18 Ã¢â‚¬â€ Opt-In RANSAC + 3x3 Homography Deskew & Lightweight TPS Spine Dewarp
 // =============================================================================
 DeskewResult deskewAndDewarpScan(
     const uint8_t* rgbData,

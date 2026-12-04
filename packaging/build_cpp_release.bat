@@ -2,7 +2,7 @@
 setlocal EnableExtensions EnableDelayedExpansion
 
 REM ============================================================================
-REM Vellum v3.0.0 Studio Core - Dual-Core C++17 Release Builder (CUDA + DirectML)
+REM Vellum v3.1.0 Studio Core - Dual-Core C++17 Release Builder (CUDA + DirectML)
 REM
 REM Usage:
 REM   packaging\build_cpp_release.bat [AUTO|DUAL|CUDA|DML]
@@ -11,7 +11,7 @@ REM   AUTO / DUAL : Builds BOTH CUDA core (Vellum_Runtime\Vellum_Core.exe)
 REM                 AND lightweight DirectML core (Vellum_Runtime\dml\Vellum_Core_DML.exe)
 REM                 sharing Vellum_Runtime\frontend\dist and Vellum_Runtime\fonts,
 REM                 plus root Dual-Core Vellum.exe launcher.
-REM                 -> release\Vellum-v3.0.0-Windows-x64-Universal.zip
+REM                 -> release\Vellum-v3.1.0-Windows-x64-Universal.zip
 REM   CUDA        : Builds CUDA core only
 REM   DML         : Builds DirectML core only
 REM ============================================================================
@@ -64,13 +64,13 @@ set "CPP_DIR=%ROOT_DIR%\backend-cpp"
 set "STAGE_DIR=%ROOT_DIR%\Vellum_Runtime"
 set "ROOT_LAUNCHER=%ROOT_DIR%\Vellum.exe"
 set "RELEASE_DIR=%ROOT_DIR%\release"
-set "ZIP_NAME=Vellum-v3.0.0-Windows-x64-Universal.zip"
-if /I "%VARIANT_ARG%"=="CUDA" set "ZIP_NAME=Vellum-v3.0.0-Windows-x64-CUDA.zip"
-if /I "%VARIANT_ARG%"=="DML" set "ZIP_NAME=Vellum-v3.0.0-Windows-x64-DirectML.zip"
+set "ZIP_NAME=Vellum-v3.1.0-Windows-x64-Universal.zip"
+if /I "%VARIANT_ARG%"=="CUDA" set "ZIP_NAME=Vellum-v3.1.0-Windows-x64-CUDA.zip"
+if /I "%VARIANT_ARG%"=="DML" set "ZIP_NAME=Vellum-v3.1.0-Windows-x64-DirectML.zip"
 set "ZIP_PATH=%RELEASE_DIR%\%ZIP_NAME%"
 
 echo ============================================================================
-echo   Vellum v3.0.0 Studio Core - Dual-Core Release Builder
+echo   Vellum v3.1.0 Studio Core - Dual-Core Release Builder
 echo ============================================================================
 echo   Project Root    : %ROOT_DIR%
 echo   Target Mode     : %VARIANT_ARG% (CUDA=%BUILD_CUDA%, DirectML=%BUILD_DML%)
@@ -177,13 +177,13 @@ if "%BUILD_CUDA%"=="1" (
     echo.
     call :CompileCore CUDA "build-cuda"
     if errorlevel 1 exit /b 1
-    set "LAUNCHER_BIN=%CUDA_BIN_DIR%\Vellum-Launcher.exe"
+    set "LAUNCHER_BIN=%CUDA_BIN_DIR%\Vellum.exe"
 )
 
 if "%BUILD_DML%"=="1" (
     call :CompileCore DML "build-dml"
     if errorlevel 1 exit /b 1
-    if not defined LAUNCHER_BIN set "LAUNCHER_BIN=%DML_BIN_DIR%\Vellum-Launcher.exe"
+    if not defined LAUNCHER_BIN set "LAUNCHER_BIN=%DML_BIN_DIR%\Vellum.exe"
 )
 
 REM ----------------------------------------------------------------------------
@@ -204,7 +204,7 @@ mkdir "%STAGE_DIR%\frontend\dist"
 if errorlevel 1 exit /b 1
 
 if "%BUILD_CUDA%"=="1" (
-    copy /y "%CUDA_BIN_DIR%\Vellum.exe" "%STAGE_DIR%\Vellum_Core.exe" >nul
+    copy /y "%CUDA_BIN_DIR%\Vellum_Core.exe" "%STAGE_DIR%\Vellum_Core.exe" >nul
     if errorlevel 1 exit /b 1
     copy /y "%CUDA_BIN_DIR%\*.dll" "%STAGE_DIR%\" >nul
     if errorlevel 1 exit /b 1
@@ -217,7 +217,7 @@ if "%BUILD_CUDA%"=="1" (
 if "%BUILD_DML%"=="1" (
     mkdir "%STAGE_DIR%\dml"
     if errorlevel 1 exit /b 1
-    copy /y "%DML_BIN_DIR%\Vellum.exe" "%STAGE_DIR%\dml\Vellum_Core_DML.exe" >nul
+    copy /y "%DML_BIN_DIR%\Vellum_Core.exe" "%STAGE_DIR%\dml\Vellum_Core_DML.exe" >nul
     if errorlevel 1 exit /b 1
     copy /y "%DML_BIN_DIR%\*.dll" "%STAGE_DIR%\dml\" >nul
     if errorlevel 1 exit /b 1
@@ -283,7 +283,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
 
 echo.
 echo ============================================================================
-echo   [SUCCESS] Vellum v3.0.0 Studio Core Dual-Core Release Build Complete.
+echo   [SUCCESS] Vellum v3.1.0 Studio Core Dual-Core Release Build Complete.
 echo ============================================================================
 endlocal
 exit /b 0
@@ -306,7 +306,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-cmake --build "%BUILD_SUBDIR%" --config Release --target MangaFlowAI MangaFlowCppLauncher test_psd_writer --parallel
+cmake --build "%BUILD_SUBDIR%" --config Release --target VellumCore VellumLauncher test_psd_writer --parallel
 set "STEP_ERR=!ERRORLEVEL!"
 popd
 if not "!STEP_ERR!"=="0" (
@@ -323,12 +323,12 @@ if exist "%BIN_DIR%\test_psd_writer.exe" (
     )
 )
 
-if not exist "%BIN_DIR%\Vellum.exe" (
-    echo [ERROR] Missing "%BIN_DIR%\Vellum.exe"
+if not exist "%BIN_DIR%\Vellum_Core.exe" (
+    echo [ERROR] Missing "%BIN_DIR%\Vellum_Core.exe"
     exit /b 1
 )
-if not exist "%BIN_DIR%\Vellum-Launcher.exe" (
-    echo [ERROR] Missing "%BIN_DIR%\Vellum-Launcher.exe"
+if not exist "%BIN_DIR%\Vellum.exe" (
+    echo [ERROR] Missing "%BIN_DIR%\Vellum.exe"
     exit /b 1
 )
 if not exist "%BIN_DIR%\onnxruntime.dll" (

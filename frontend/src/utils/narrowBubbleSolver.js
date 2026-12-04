@@ -622,6 +622,7 @@ function solveDPLayoutAtScale({
   fontStyle,
   align,
   inset,
+  strokeWidth = 0,
   measureFn,
 }) {
   const numSegs = segments.length;
@@ -754,11 +755,20 @@ function solveDPLayoutAtScale({
     );
     const roomAxis = hasCommonBand ? commonAxisX : computedAxis;
 
-    // Choose effective room width per band based on alignment
-    const effectiveWidths =
+    // Choose effective room width per band based on alignment, guaranteeing a safe
+    // minimum chord width >= max(28, boxW * 0.55) inside the bubble's safe interior so
+    // a pinched polygon vertex never collapses line width to near-zero.
+    const safeFloorW = Math.min(Math.max(1, boxW - 2 * wallPad), Math.max(28, boxW * 0.55));
+    const strokeAndItalicReserve = Math.max(0, 2 * (Number(strokeWidth) || 0)) + 0.12 * fontSize;
+    const rawWidths =
       align === 'center'
         ? bandWidths
         : bands.map((b) => b.width);
+    const effectiveWidths = rawWidths.map((w, idx) => {
+      if (!bands[idx]?.valid) return 0;
+      const reserved = w - strokeAndItalicReserve;
+      return Math.max(Math.min(w, safeFloorW), reserved);
+    });
 
     // DP state: dp[lineIdx][segEnd][hRun] where hRun in {0, 1, 2}
     const strideSeg = MAX_CONSECUTIVE_HYPHENS;
@@ -1129,6 +1139,7 @@ export function solveNarrowBubbleLayout({
       align,
       enableHyphenation ? 1 : 0,
       baseInset.toFixed(2),
+      strokePad.toFixed(2),
       lockFontSize ? 1 : 0,
       fontRenderKey,
     ].join('|');
@@ -1176,6 +1187,7 @@ export function solveNarrowBubbleLayout({
       fontStyle,
       align,
       inset: curInset,
+      strokeWidth: strokePad,
       measureFn: measurer,
     });
   };
@@ -1286,6 +1298,131 @@ export function solveNarrowBubbleLayout({
       usedHalvedMargin = isPolygonRoom;
       usedHyphenation = Boolean(enableHyphenation && segs.length > wholeWordSegments.length);
     }
+  }
+
+  // Hard invariant guard: NEVER return an unwrapped single line (or any line) whose
+  // rendered width exceeds availableWidth. If DP still overflowed, greedily wrap words
+  // (hyphenating/breaking long words >= 6 chars) and scale fontSize down cleanly until
+  // maxLineWidth <= availableWidth AND totalHeight <= availableHeight.
+  const maxAvailW = Math.max(28, boxW - 2 * Math.max(4, Math.min(10, boxW * 0.06), baseInset * 0.5) - Math.max(0, 2 * strokePad));
+  const maxAvailH = Math.max(12, boxH - 2 * Math.max(4, Math.min(10, boxH * 0.05)));
+  const hasHorizOverflow =
+    !chosen ||
+    !Array.isArray(chosen.lines) ||
+    chosen.lines.length === 0 ||
+    chosen.lines.some((l) => (l.measuredWidth || 0) > maxAvailW + 0.5);
+
+  if (hasHorizOverflow && !lockFontSize) {
+    const greedyWrap = (fs) => {
+      const meas = createFontMeasurer(fs, fontFamily, fontStyle, measureText);
+      const rawParas = cleanText.split('\n');
+      const wrapped = [];
+      for (let p = 0; p < rawParas.length; p += 1) {
+        const words = rawParas[p].trim().split(/\s+/).filter(Boolean);
+        if (words.length === 0) continue;
+        let cur = '';
+        for (let wi = 0; wi < words.length; wi += 1) {
+          const word = words[wi];
+          const cand = cur ? `${cur} ${word}` : word;
+          if (meas(cand) <= maxAvailW) {
+            cur = cand;
+            continue;
+          }
+          if (cur) {
+            wrapped.push(cur);
+            cur = '';
+          }
+          if (meas(word) <= maxAvailW) {
+            cur = word;
+          } else {
+            // Hyphenate or character-break long words >= 6 chars so no line overflows
+            const parts = word.length >= HYPHENATION_MIN_WORD_LEN ? hyphenateLatinWord(word) : [word];
+            let chunk = '';
+            if (parts.length > 1) {
+              for (let pi = 0; pi < parts.length; pi += 1) {
+                const isLastPart = pi === parts.length - 1;
+                const testChunk = chunk + parts[pi] + (isLastPart ? '' : '-');
+                if (chunk && meas(testChunk) > maxAvailW) {
+                  wrapped.push(`${chunk}-`);
+                  chunk = parts[pi];
+                } else {
+                  chunk += parts[pi];
+                }
+              }
+              cur = chunk;
+            } else {
+              for (let ci = 0; ci < word.length; ci += 1) {
+                const next = chunk + word[ci];
+                if (chunk && meas(next) > maxAvailW) {
+                  wrapped.push(chunk);
+                  chunk = word[ci];
+                } else {
+                  chunk = next;
+                }
+              }
+              cur = chunk;
+            }
+          }
+        }
+        if (cur) wrapped.push(cur);
+      }
+      const linePitch = fs * resolvedLineHeight;
+      let maxW = 0;
+      for (let i = 0; i < wrapped.length; i += 1) {
+        const w = meas(wrapped[i]);
+        if (w > maxW) maxW = w;
+      }
+      return {
+        fs,
+        pitch: linePitch,
+        wrapped,
+        maxW,
+        totalH: wrapped.length * linePitch,
+        meas,
+      };
+    };
+
+    let fs = Math.max(6, Math.min(targetFontSize, chosen?.fontSize || targetFontSize));
+    let bestWrap = greedyWrap(fs);
+    while (fs > 6 && (bestWrap.maxW > maxAvailW + 0.5 || bestWrap.totalH > maxAvailH + 0.5)) {
+      fs = Math.max(6, Math.round((fs * 0.9) * 10) / 10);
+      bestWrap = greedyWrap(fs);
+    }
+
+    const totalH = bestWrap.totalH;
+    const startY = Math.max(4, (boxH - totalH) * 0.5);
+    const axisX = boxW * 0.5;
+    const leftEdge = Math.max(4, (boxW - maxAvailW) * 0.5);
+    const rightEdge = leftEdge + maxAvailW;
+    chosen = {
+      overflow: bestWrap.maxW > maxAvailW + 0.5 || bestWrap.totalH > maxAvailH + 0.5,
+      cost: 0,
+      fontSize: bestWrap.fs,
+      pitch: bestWrap.pitch,
+      roomAxis: axisX,
+      lines: bestWrap.wrapped.map((lineText, idx) => {
+        const mw = bestWrap.meas(lineText);
+        const rw = Math.max(1, Math.min(maxAvailW, mw));
+        const lx =
+          align === 'left'
+            ? leftEdge
+            : align === 'right'
+            ? Math.max(leftEdge, rightEdge - rw)
+            : Math.max(leftEdge, axisX - rw * 0.5);
+        return {
+          text: lineText,
+          x: lx,
+          y: startY + idx * bestWrap.pitch,
+          width: rw,
+          roomWidth: maxAvailW,
+          measuredWidth: mw,
+          bandLeft: leftEdge,
+          bandRight: rightEdge,
+        };
+      }),
+    };
+    chosenScale = bestWrap.fs / targetFontSize;
+    stepUsed = 7;
   }
 
   const finalFontSize = Math.max(6, Math.round(chosen.fontSize));

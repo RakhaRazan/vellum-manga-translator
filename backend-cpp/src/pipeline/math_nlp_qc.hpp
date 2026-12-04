@@ -119,11 +119,4 @@ struct TranslationQcPair {
     std::string translated_text;
 };
 
-/// Compute 3-feature Mahalanobis distance D_M(x) = sqrt((x - mu)^T Sigma^-1 (x - mu))
-/// over [log((len_trans+1)/(len_src+1)), punct_mismatch, digit_mismatch] and return IDs
-/// exceeding `mahalanobis_thresh` (default 3.2).
-std::vector<std::string> detectTranslationAnomaliesMahalanobis(
-    const std::vector<TranslationQcPair>& pairs,
-    float mahalanobis_thresh = 3.2f);
-
 }  // namespace mangaflow::pipeline::math_nlp

@@ -827,6 +827,7 @@ json SettingsManager::build_default_settings() {
         {"borderless_threshold", nullptr},
         {"enable_adaptive_tiling", true},
         {"sfx_suppress_iou", 0.60},
+        {"extreme_balloon_sensitivity", 50},
         {"ocr_model", "auto"},
         {"inpainting_model", "lama-manga"},
         {"inpaint_api_url", "http://127.0.0.1:8188"},
@@ -848,7 +849,6 @@ json SettingsManager::build_default_settings() {
         {"enable_hyphenation", true},
         {"auto_deskew_scans", false},
         {"auto_mask_furigana_ocr", true},
-        {"smart_ssim_export", true},
         // Tab 5: Typesetting
         {"font_family", R"("CC Wild Words", "Anime Ace", "Segoe UI Symbol", "Noto Sans Symbols 2", "Noto Sans", sans-serif)"},
         {"font_fallback_chain", json::array({"CC Wild Words", "Anime Ace", "Segoe UI Symbol", "Noto Sans Symbols 2", "Noto Sans", "sans-serif"})},
@@ -1120,6 +1120,10 @@ json SettingsManager::sanitize_and_merge(const json& raw, const json& base) cons
         ? clamp_double(raw["sfx_suppress_iou"], 0.05, 1.0, current.value("sfx_suppress_iou", 0.60))
         : current.value("sfx_suppress_iou", 0.60);
 
+    const int extreme_balloon_sensitivity = (raw.contains("extreme_balloon_sensitivity") && !raw["extreme_balloon_sensitivity"].is_null())
+        ? std::clamp(static_cast<int>(std::lround(clamp_double(raw["extreme_balloon_sensitivity"], 0.0, 100.0, static_cast<double>(current.value("extreme_balloon_sensitivity", 50))))), 0, 100)
+        : std::clamp(current.value("extreme_balloon_sensitivity", 50), 0, 100);
+
     std::string ocr_model = current.value("ocr_model", std::string("auto"));
     if (raw.contains("ocr_model") && !raw["ocr_model"].is_null()) {
         ocr_model = normalize_ocr_model(json_to_string(raw["ocr_model"]));
@@ -1233,10 +1237,6 @@ json SettingsManager::sanitize_and_merge(const json& raw, const json& base) cons
     const bool auto_mask_furigana_ocr = (raw.contains("auto_mask_furigana_ocr") && !raw["auto_mask_furigana_ocr"].is_null())
         ? coerce_bool(raw["auto_mask_furigana_ocr"], current.value("auto_mask_furigana_ocr", true))
         : current.value("auto_mask_furigana_ocr", true);
-
-    const bool smart_ssim_export = (raw.contains("smart_ssim_export") && !raw["smart_ssim_export"].is_null())
-        ? coerce_bool(raw["smart_ssim_export"], current.value("smart_ssim_export", true))
-        : current.value("smart_ssim_export", true);
 
     // Tab 5: Typesetting
     std::vector<std::string> font_fallback_chain;
@@ -1368,6 +1368,7 @@ json SettingsManager::sanitize_and_merge(const json& raw, const json& base) cons
         {"borderless_threshold", borderless_threshold},
         {"enable_adaptive_tiling", enable_adaptive_tiling},
         {"sfx_suppress_iou", sfx_suppress_iou},
+        {"extreme_balloon_sensitivity", extreme_balloon_sensitivity},
         {"ocr_model", ocr_model},
         {"inpainting_model", inpainting_model},
         {"inpaint_api_url", inpaint_api_url},
@@ -1388,7 +1389,6 @@ json SettingsManager::sanitize_and_merge(const json& raw, const json& base) cons
         {"enable_hyphenation", enable_hyphenation},
         {"auto_deskew_scans", auto_deskew_scans},
         {"auto_mask_furigana_ocr", auto_mask_furigana_ocr},
-        {"smart_ssim_export", smart_ssim_export},
         {"font_family", font_family},
         {"font_fallback_chain", font_fallback_chain},
         {"auto_fit_font_size", auto_fit_font_size},

@@ -17,9 +17,9 @@ import { useShallow } from 'zustand/react/shallow';
 import useEditorStore from '../store/useEditorStore.js';
 
 const SOURCE_LANGUAGES = [
-  { value: 'ja', label: 'JA · Manga' },
-  { value: 'ko', label: 'KO · Manhwa' },
-  { value: 'zh', label: 'ZH · Manhua' },
+  { value: 'ja', label: 'Japanese' },
+  { value: 'ko', label: 'Korean' },
+  { value: 'zh', label: 'Chinese' },
 ];
 
 const TARGET_LANGUAGES = [

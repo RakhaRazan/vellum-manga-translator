@@ -14,6 +14,7 @@
 #endif
 
 #include "app_context.hpp"
+#include "detector/geometry_postproc.hpp"
 #include "pipeline/ort_provider.hpp"
 #include "routes/routes_export.hpp"
 #include "routes/routes_pipeline.hpp"
@@ -293,6 +294,109 @@ int WINAPI WinMain(
     using namespace mangaflow;
 
     const std::string cmd_line = lpCmdLine ? std::string(lpCmdLine) : std::string();
+
+    if (cmd_line.find("--self-test-inpaint") != std::string::npos) {
+        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+            FILE* fp_out = nullptr;
+            FILE* fp_err = nullptr;
+            freopen_s(&fp_out, "CONOUT$", "w", stdout);
+            freopen_s(&fp_err, "CONOUT$", "w", stderr);
+        }
+        const fs::path exe_dir_st = get_executable_dir();
+        pipeline::ModelManager mm(std::nullopt, pipeline::ModelManager::find_workspace_models_dir(exe_dir_st));
+        pipeline::LamaInpainter inp(mm);
+        pipeline::InpaintOptions iopts;
+        iopts.enable_3tier_inpaint = true;
+        iopts.refine_mask = false;
+        iopts.force_cpu = true;
+
+        constexpr int W = 200;
+        constexpr int H = 240;
+
+        // Test 1: 200x240 white speech bubble with black border and black vertical text columns
+        std::vector<uint8_t> img1(static_cast<size_t>(W) * static_cast<size_t>(H) * 3ULL, 255);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const bool border = (x < 6 || x >= W - 6 || y < 6 || y >= H - 6);
+                const bool text_col = ((x >= 55 && x < 65) || (x >= 95 && x < 105) || (x >= 135 && x < 145)) &&
+                                      (y >= 40 && y < 200) && ((y / 14) % 2 == 0);
+                if (border || text_col) {
+                    const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3ULL;
+                    img1[off + 0] = 10; img1[off + 1] = 10; img1[off + 2] = 10;
+                }
+            }
+        }
+        vellum::detector::BubbleDetection d1;
+        d1.id = 0;
+        d1.class_id = vellum::detector::ClassId::SpeechBubble;
+        d1.bbox = {0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H)};
+        d1.safe_bbox = {16.0f, 16.0f, static_cast<float>(W - 16), static_cast<float>(H - 16)};
+        const auto m1 = vellum::detector::buildTextStrokeInpaintMask(img1.data(), W, H, {d1});
+        iopts.bboxes = std::vector<std::array<int, 4>>{{0, 0, W, H}};
+        const auto r1 = inp.inpaint_rgb(img1.data(), W, H, m1, iopts);
+        int dark_rem = 0, tot1 = 0;
+        for (int y = 16; y < H - 16; ++y) {
+            for (int x = 16; x < W - 16; ++x) {
+                const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3ULL;
+                const int lum = (299 * r1.rgb[off] + 587 * r1.rgb[off + 1] + 114 * r1.rgb[off + 2]) / 1000;
+                if (lum < 120) ++dark_rem;
+                ++tot1;
+            }
+        }
+        const double dark_pct = 100.0 * static_cast<double>(dark_rem) / static_cast<double>(std::max(1, tot1));
+
+        // Test 2: 200x240 dark brown box RGB(35,25,20) with white text RGB(250,250,250) + 3px black outline RGB(5,5,5)
+        std::vector<uint8_t> img2(static_cast<size_t>(W) * static_cast<size_t>(H) * 3ULL);
+        for (size_t i = 0; i < static_cast<size_t>(W) * static_cast<size_t>(H); ++i) {
+            img2[i * 3 + 0] = 35; img2[i * 3 + 1] = 25; img2[i * 3 + 2] = 20;
+        }
+        auto is_white_glyph = [](int x, int y) {
+            return ((x >= 65 && x < 75) || (x >= 120 && x < 130)) &&
+                   (y >= 45 && y < 195) && ((y / 18) % 2 == 0);
+        };
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3ULL;
+                if (is_white_glyph(x, y)) {
+                    img2[off + 0] = 250; img2[off + 1] = 250; img2[off + 2] = 250;
+                } else {
+                    bool near_glyph = false;
+                    for (int dy = -3; dy <= 3 && !near_glyph; ++dy) {
+                        for (int dx = -3; dx <= 3; ++dx) {
+                            if (is_white_glyph(x + dx, y + dy)) { near_glyph = true; break; }
+                        }
+                    }
+                    if (near_glyph) {
+                        img2[off + 0] = 5; img2[off + 1] = 5; img2[off + 2] = 5;
+                    }
+                }
+            }
+        }
+        vellum::detector::BubbleDetection d2;
+        d2.id = 0;
+        d2.class_id = vellum::detector::ClassId::NarrationBox;
+        d2.bbox = {0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H)};
+        d2.safe_bbox = {16.0f, 16.0f, static_cast<float>(W - 16), static_cast<float>(H - 16)};
+        const auto m2 = vellum::detector::buildTextStrokeInpaintMask(img2.data(), W, H, {d2});
+        const auto r2 = inp.inpaint_rgb(img2.data(), W, H, m2, iopts);
+        int white_rem = 0, halo_rem = 0, tot2 = 0;
+        for (int y = 16; y < H - 16; ++y) {
+            for (int x = 16; x < W - 16; ++x) {
+                const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3ULL;
+                const int lum = (299 * r2.rgb[off] + 587 * r2.rgb[off + 1] + 114 * r2.rgb[off + 2]) / 1000;
+                if (lum > 180) ++white_rem;
+                if (lum < 12) ++halo_rem;
+                ++tot2;
+            }
+        }
+        const double white_pct = 100.0 * static_cast<double>(white_rem) / static_cast<double>(std::max(1, tot2));
+        const double halo_pct = 100.0 * static_cast<double>(halo_rem) / static_cast<double>(std::max(1, tot2));
+        const bool ok = (dark_pct < 0.5) && (white_rem == 0) && (halo_pct < 1.0);
+        std::printf("[SELF-TEST-INPAINT] %s | WhiteBubble dark_rem=%.3f%% | DarkBox white_rem=%.3f%% halo_rem=%.3f%%\n",
+                    ok ? "PASS" : "FAIL", dark_pct, white_pct, halo_pct);
+        std::fflush(stdout);
+        return ok ? 0 : 1;
+    }
     const bool headless = util::env_flag_enabled(L"VELLUM_HEADLESS") ||
                           util::env_flag_enabled(L"MANGAFLOW_HEADLESS") ||
                           cmd_line.find("--headless") != std::string::npos;

@@ -147,7 +147,7 @@ export default function AppearanceTab({ ctx }) {
                 </SectionCard>
 
                 <SectionCard
-                  title="Accent Color Preset"
+                  title="Accent Color"
                   subtitle="Highlights active stages, selected layers, primary actions, and focus rings live."
                 >
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">

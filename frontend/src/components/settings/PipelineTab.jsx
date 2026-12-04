@@ -308,6 +308,107 @@ export default function PipelineTab({ ctx }) {
                             </span>
                           </label>
                         </div>
+
+                        {(() => {
+                          const sensitivity = Math.max(
+                            0,
+                            Math.min(
+                              100,
+                              Math.round(
+                                Number(draftPipeline.extremeBalloonSensitivity ?? 50) / 25
+                              ) * 25
+                            )
+                          );
+                          const tierMeta = {
+                            0: {
+                              label: 'Off',
+                              helper: 'Standard bubble detection only. Fastest for clean oval speech balloons.',
+                            },
+                            25: {
+                              label: 'Light',
+                              helper: 'Adds support for dark inverted bubbles, dashed outlines, and panel-edge balloons.',
+                            },
+                            50: {
+                              label: 'Balanced',
+                              helper: 'Recommended. Combines dual detectors to catch sunbursts, spiky shouts, and narrow boxes.',
+                            },
+                            75: {
+                              label: 'High',
+                              helper: 'Deep scan with contrast inversion for heavy black balloons and dense action pages.',
+                            },
+                            100: {
+                              label: 'Maximum',
+                              helper: 'Captures faint floating text and experimental layouts; may pick up minor background text.',
+                            },
+                          }[sensitivity] || {
+                            label: 'Balanced',
+                            helper: 'Recommended. Combines dual detectors to catch sunbursts, spiky shouts, and narrow boxes.',
+                          };
+                          return (
+                            <div
+                              className="pt-1.5 space-y-1.5"
+                              data-testid="pipeline-extreme-balloon-sensitivity"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <label
+                                  htmlFor="pipeline-extreme-sensitivity-slider"
+                                  className="text-[11px] font-medium text-studio-text-secondary"
+                                >
+                                  Irregular Balloon Detection
+                                </label>
+                                <span
+                                  data-testid="pipeline-extreme-sensitivity-pill"
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-studio-accent/15 text-studio-accent font-mono text-[10px] font-semibold tabular-nums"
+                                >
+                                  {sensitivity}% {tierMeta.label}
+                                </span>
+                              </div>
+                              <input
+                                id="pipeline-extreme-sensitivity-slider"
+                                data-testid="pipeline-extreme-sensitivity-slider"
+                                type="range"
+                                min={0}
+                                max={100}
+                                step={25}
+                                value={sensitivity}
+                                onChange={(e) =>
+                                  setDraftPipeline((prev) => ({
+                                    ...prev,
+                                    extremeBalloonSensitivity: Number(e.target.value),
+                                  }))
+                                }
+                                className="w-full h-1.5 accent-studio-accent cursor-pointer"
+                              />
+                              <div className="flex items-center justify-between text-[10px] font-mono text-studio-muted">
+                                {[0, 25, 50, 75, 100].map((stop) => (
+                                  <button
+                                    key={stop}
+                                    type="button"
+                                    onClick={() =>
+                                      setDraftPipeline((prev) => ({
+                                        ...prev,
+                                        extremeBalloonSensitivity: stop,
+                                      }))
+                                    }
+                                    className={`cursor-pointer transition-colors hover:text-studio-text ${
+                                      sensitivity === stop
+                                        ? 'text-studio-accent font-semibold'
+                                        : 'text-studio-muted'
+                                    }`}
+                                  >
+                                    {stop}%
+                                  </button>
+                                ))}
+                              </div>
+                              <p className="text-[11px] leading-snug text-studio-muted">
+                                {tierMeta.helper}
+                              </p>
+                              <p className="text-[11px] leading-snug text-studio-muted/80">
+                                Tip: Keep at 50% for most series. Raise to 75% for action manga with black or sunburst balloons, or set to 0% for faster clean webtoons.
+                              </p>
+                            </div>
+                          );
+                        })()}
                       </div>
                     </div>
 
@@ -1188,31 +1289,6 @@ export default function PipelineTab({ ctx }) {
                             setDraftPipeline((prev) => ({
                               ...prev,
                               skipBlankPages: val,
-                            }))
-                          }
-                        />
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <label
-                            htmlFor="pipeline-smart-ssim"
-                            className="text-xs font-medium text-studio-text block"
-                          >
-                            Smart Grayscale & SSIM Export
-                          </label>
-                          <p className="text-[11px] text-studio-text-muted">
-                            Auto-detects B&W manga pages and optimizes JPEG quality via SSIM.
-                          </p>
-                        </div>
-                        <ToggleSwitch
-                          id="pipeline-smart-ssim"
-                          label="Smart Grayscale & SSIM Export"
-                          checked={draftPipeline.smartSsimExport !== false}
-                          onChange={(val) =>
-                            setDraftPipeline((prev) => ({
-                              ...prev,
-                              smartSsimExport: val,
                             }))
                           }
                         />

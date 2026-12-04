@@ -6,6 +6,7 @@ import {
   Layers,
   ListOrdered,
   Loader2,
+  Pause,
   Play,
   Settings,
   Square,
@@ -16,9 +17,9 @@ import { formatShortModelName } from './StatusBar.jsx';
 import SeriesProfilePicker from './SeriesProfilePicker.jsx';
 
 const SOURCE_LANGUAGES = [
-  { value: 'ja', label: 'JA · Manga' },
-  { value: 'ko', label: 'KO · Manhwa' },
-  { value: 'zh', label: 'ZH · Manhua' },
+  { value: 'ja', label: 'Japanese' },
+  { value: 'ko', label: 'Korean' },
+  { value: 'zh', label: 'Chinese' },
 ];
 
 const TRANSLATION_TONES = [
@@ -51,6 +52,8 @@ export default function FrontControlBar({
   profilesVersion = 0,
   onProfilesChanged,
   isProcessing = false,
+  isPaused = false,
+  onTogglePause,
   isStopping = false,
   isWorkspaceUnlocked = true,
   skipCompleted = true,
@@ -430,6 +433,37 @@ export default function FrontControlBar({
             </>
           )}
         </button>
+
+        {/* Pause / Resume Batch Button */}
+        {isProcessing && onTogglePause && (
+          <button
+            type="button"
+            data-testid="front-control-pause-btn"
+            onClick={onTogglePause}
+            title={
+              isPaused
+                ? 'Resume paused batch processing'
+                : 'Pause after current stage finishes (non-destructive)'
+            }
+            className={`h-6 px-2.5 text-[11px] font-medium rounded flex items-center gap-1 transition-colors cursor-pointer shrink-0 ${
+              isPaused
+                ? 'bg-studio-accent text-studio-accent-fg hover:opacity-90'
+                : 'border border-studio-border bg-studio-surface text-studio-text hover:bg-studio-hover'
+            }`}
+          >
+            {isPaused ? (
+              <>
+                <Play className="h-2.5 w-2.5 fill-current" />
+                <span>Resume</span>
+              </>
+            ) : (
+              <>
+                <Pause className="h-2.5 w-2.5" />
+                <span>Pause</span>
+              </>
+            )}
+          </button>
+        )}
 
         {/* Stop / Cancel Batch Button */}
         {isProcessing && onCancel && (

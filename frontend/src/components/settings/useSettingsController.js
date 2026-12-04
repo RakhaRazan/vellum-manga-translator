@@ -715,6 +715,7 @@ export function useSettingsController({ isOpen, onClose, onSaved, onApplyTypeset
       ),
       enableAdaptiveTiling: Boolean(draftPipeline.enableAdaptiveTiling ?? true),
       sfxSuppressIou: Number(draftPipeline.sfxSuppressIou ?? 0.60),
+      extremeBalloonSensitivity: Math.max(0, Math.min(100, Math.round(Number(draftPipeline.extremeBalloonSensitivity ?? 50) / 25) * 25)),
       ocrModel: draftPipeline.ocrModel || 'auto',
       inpaintingModel: draftPipeline.inpaintingModel || 'lama-manga',
       inpaintApiUrl:
@@ -784,6 +785,7 @@ export function useSettingsController({ isOpen, onClose, onSaved, onApplyTypeset
         borderlessThreshold: null,
         enableAdaptiveTiling: true,
         sfxSuppressIou: 0.60,
+        extremeBalloonSensitivity: 50,
         ocrModel: 'auto',
         inpaintingModel: 'lama-manga',
         inpaintApiUrl: 'http://127.0.0.1:8188',
@@ -801,7 +803,6 @@ export function useSettingsController({ isOpen, onClose, onSaved, onApplyTypeset
         autoDeskewScans: false,
         autoMaskFuriganaOcr: true,
         skipBlankPages: true,
-        smartSsimExport: true,
       }));
     } else if (activeTab === 'providers') {
       const preset =
@@ -873,6 +874,68 @@ export function useSettingsController({ isOpen, onClose, onSaved, onApplyTypeset
         pipelineModelsData?.inpainting
       ),
     [pipelineModelsData]
+  );
+
+  // Apply a quick comic studio preset without ever overwriting LLM provider, keys, model, targetLang, glossary, or customInstructions
+  const applyStudioPreset = useCallback(
+    (preset) => {
+      if (!preset) return;
+      const aotAvailable = Boolean(
+        inpaintingModelOptions.find(
+          (m) =>
+            m.id === 'aot-inpainting' &&
+            m.installed !== false &&
+            m.readyForInference !== false
+        )
+      );
+      const resolvedInpaint =
+        preset.inpaintingModel === 'aot-inpainting' && !aotAvailable
+          ? 'lama-standard'
+          : preset.inpaintingModel || 'lama-manga';
+
+      const pipelinePatch = {
+        sourceLang: preset.sourceLang,
+        readingOrder: preset.readingOrder,
+        detectionModel:
+          preset.detectionModel || 'vellum-det-yolo11m-seg-1024-fp16',
+        detectorPrecision: preset.detectorPrecision || 'balanced',
+        ocrModel: preset.ocrModel || 'auto',
+        inpaintingModel: resolvedInpaint,
+        extremeBalloonSensitivity: preset.extremeBalloonSensitivity,
+        autoMaskFuriganaOcr: Boolean(preset.autoMaskFuriganaOcr),
+        honorificsPolicy: preset.honorificsPolicy,
+        translationTone: preset.translationTone,
+        enableAdaptiveTiling: true,
+        sfxSuppressIou: 0.60,
+        enable3TierInpaint: true,
+        enableToneMatch: true,
+        skipBlankPages: true,
+        autoDeskewScans: false,
+        useVision: false,
+      };
+
+      const typesettingPatch = {
+        enableHyphenation: Boolean(preset.enableHyphenation),
+        autoFitFontSize: true,
+        autoTiltText: false,
+      };
+
+      setDraftPipeline((prev) => ({
+        ...prev,
+        ...pipelinePatch,
+      }));
+      setDraftTypesetting((prev) => ({
+        ...prev,
+        ...typesettingPatch,
+      }));
+      updatePipelineConfig(pipelinePatch);
+      updateTypesetting(typesettingPatch);
+      setSaveFeedback({
+        type: 'success',
+        text: `Applied "${preset.label}" — click Save Settings to persist`,
+      });
+    },
+    [inpaintingModelOptions, updatePipelineConfig, updateTypesetting]
   );
 
   const selectedDetectionModelInfo = useMemo(
@@ -1127,6 +1190,7 @@ export function useSettingsController({ isOpen, onClose, onSaved, onApplyTypeset
     removeChainItem,
     handleSaveAll,
     handleResetActiveTab,
+    applyStudioPreset,
     detectionModelOptions,
     ocrModelOptions,
     inpaintingModelOptions,

@@ -1,10 +1,10 @@
-# Vellum Comic Translator - System Specification (v3.0.0 Native C++17)
+# Vellum Comic Translator - System Specification (v3.1.0 Native C++17)
 
 ## 1. Overview & Project Vision
 
 This project is a high-performance, local-first, offline-capable desktop application for translating Japanese Manga (`ja`), Korean Manhwa (`ko`), and Chinese Manhua (`zh`) into Indonesian (`id`) or English (`en`).
 
-### Key Principles (v3.0.0 Native C++17 Architecture)
+### Key Principles (v3.1.0 Native C++17 Architecture)
 - **100% Native C++17 & Offline-First**: Zero Python runtime dependency. All computer vision, OCR, and inpainting models execute directly inside the native process via the official ONNX Runtime C++ API (`onnxruntime_cxx_api.h`).
 - **Smart Hybrid Hardware Routing (`CUDAExecutionProvider` → `DmlExecutionProvider` → `CPUExecutionProvider`)**: In default `"hybrid"` mode, heavy 2D spatial vision models (Detector Engine v2 & LaMa/AOT Inpainting) run on the GPU while lightweight/autoregressive OCR (`Manga OCR`, `Baberu OCR`, `RapidOCR`) runs on CPU AVX2—saving ~650 MB VRAM for local LLMs in LM Studio. Also supports `"force_gpu"` and `"cpu_only"` modes.
 - **100% Portable Relative Paths**: All runtime directories (`./models/`, `./fonts/`, `./cache/`, `./projects_cache/`, and `./settings.json`) resolve relative to the portable application root via `util::get_portable_root_dir()`.
@@ -405,7 +405,7 @@ Response:
   - The distributed release package contains only native binaries (`Vellum.exe`, `Vellum_Runtime/`, ONNX Runtime DLLs, DirectML DLLs).
   - End users do **not** need Python, PyTorch, CUDA Toolkit, node.js, or Electron installed.
 - **One-Click Automated Packager**:
-  - `packaging/build_cpp_release.bat` automates frontend building, CMake Release compilation, DLL staging into `Vellum_Runtime/`, and ZIP packaging (`release/Vellum-v3.0.0-Windows-x64-Universal.zip`).
+  - `packaging/build_cpp_release.bat` automates frontend building, CMake Release compilation, DLL staging into `Vellum_Runtime/`, and ZIP packaging (`release/Vellum-v3.1.0-Windows-x64-Universal.zip`).
 
 ---
 

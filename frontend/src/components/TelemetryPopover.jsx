@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Activity, Loader2, RotateCcw, X } from 'lucide-react';
 
 const RATE_STORAGE_KEY = 'vellum.telemetry.ratePer1M';
@@ -13,9 +13,9 @@ export default function TelemetryPopover({
   onClose,
   apiBaseUrl,
   provider = 'none',
+  liveTelemetry = null,
+  onRefresh,
 }) {
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [ratePer1M, setRatePer1M] = useState(() => {
     try {
@@ -26,32 +26,10 @@ export default function TelemetryPopover({
     }
   });
 
-  const fetchTelemetry = useCallback(async () => {
-    if (!apiBaseUrl) return;
-    setLoading(true);
-    setError('');
-    try {
-      const resp = await fetch(`${apiBaseUrl}/api/telemetry/llm`);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const json = await resp.json();
-      setData(json);
-    } catch (err) {
-      setError(err?.message || 'Failed to load LLM telemetry');
-    } finally {
-      setLoading(false);
-    }
-  }, [apiBaseUrl]);
-
-  useEffect(() => {
-    if (!isOpen) return undefined;
-    fetchTelemetry();
-    const timer = window.setInterval(() => {
-      fetchTelemetry();
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [isOpen, fetchTelemetry]);
-
   if (!isOpen) return null;
+
+  const data = liveTelemetry;
+  const loading = !data;
 
   const isLocal =
     provider === 'lmstudio' || provider === 'ollama' || provider === 'none';
@@ -81,9 +59,10 @@ export default function TelemetryPopover({
   };
 
   const handleReset = async () => {
+    setError('');
     try {
       await fetch(`${apiBaseUrl}/api/telemetry/llm/reset`, { method: 'POST' });
-      await fetchTelemetry();
+      await onRefresh?.();
     } catch (err) {
       setError(err?.message || 'Reset failed');
     }

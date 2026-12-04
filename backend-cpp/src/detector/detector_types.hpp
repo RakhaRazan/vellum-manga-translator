@@ -191,6 +191,7 @@ struct DetectorConfig {
     bool enable_waist_cut = true;
     bool auto_deskew_scans = false;
     DetectorPrecision precision = DetectorPrecision::Balanced;
+    int extreme_balloon_sensitivity = 50;  // 0..100 (0=Off, 25=Low, 50=Balanced, 75=High, 100=Max Recall)
     bool is_subpass = false;
 };
 
