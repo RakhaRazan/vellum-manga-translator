@@ -169,14 +169,22 @@ inline fs::path get_portable_root_dir() {
                fs::is_directory(dir / L"backend-cpp", ec);
     };
 
-    // When running inside `Vellum_Runtime\`, prefer the parent root folder first
-    const std::wstring leaf = to_lower_ascii(wide_to_utf8(exe_dir.filename().wstring())) == "vellum_runtime"
-        ? L"vellum_runtime"
-        : L"";
-    if (!leaf.empty()) {
+    const std::string leaf_lower = to_lower_ascii(wide_to_utf8(exe_dir.filename().wstring()));
+    // Always resolve portable root when running inside `Vellum_Runtime\` or `Vellum_Runtime\dml\`
+    // even on a fresh portable ZIP extract without pre-existing `models/` or `settings.json`.
+    if (leaf_lower == "vellum_runtime") {
         const fs::path parent = exe_dir.parent_path();
-        if (!parent.empty() && parent != exe_dir && has_root_markers(parent)) {
+        if (!parent.empty() && parent != exe_dir) {
             return parent;
+        }
+    } else if (leaf_lower == "dml") {
+        const fs::path parent = exe_dir.parent_path();
+        const std::string parent_lower = to_lower_ascii(wide_to_utf8(parent.filename().wstring()));
+        if (parent_lower == "vellum_runtime") {
+            const fs::path grand = parent.parent_path();
+            if (!grand.empty() && grand != parent) {
+                return grand;
+            }
         }
     }
 
@@ -185,7 +193,7 @@ inline fs::path get_portable_root_dir() {
     }
 
     // Support running from Vellum directory or backend-cpp/build/Release/
-    // by walking up to the portable root `Manga/` directory if present.
+    // by walking up to the portable root directory if present.
     fs::path cursor = exe_dir;
     for (int depth = 0; depth < 4; ++depth) {
         fs::path parent = cursor.parent_path();
@@ -201,8 +209,46 @@ inline fs::path get_portable_root_dir() {
     return exe_dir;
 }
 
+inline bool is_directory_writable(const fs::path& dir) {
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path probe = dir / (L".vellum_write_probe_" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+    HANDLE h = CreateFileW(
+        probe.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    CloseHandle(h);
+    return true;
+}
+
+inline fs::path get_writable_data_dir() {
+    static const fs::path resolved = []() -> fs::path {
+        const fs::path portable = get_portable_root_dir();
+        if (is_directory_writable(portable)) {
+            return portable;
+        }
+        if (auto local_app_data = get_env_wide(L"LOCALAPPDATA")) {
+            fs::path fallback = fs::path(*local_app_data) / L"Vellum";
+            std::error_code ec;
+            fs::create_directories(fallback, ec);
+            if (!ec) {
+                return fallback;
+            }
+        }
+        return portable;
+    }();
+    return resolved;
+}
+
 inline fs::path get_comic_translator_app_dir() {
-    return get_portable_root_dir();
+    return get_writable_data_dir();
 }
 
 inline std::string generate_uuid_hex() {

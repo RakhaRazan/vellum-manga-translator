@@ -11,6 +11,16 @@ import {
 const WEBTOON_MAX_WIDTH = 820;
 
 function PagePreviewSurface({ page, maxHeightClass = 'max-h-[calc(100vh-88px)]', fullWidth = false }) {
+  const imgRef = useRef(null);
+  useEffect(() => {
+    const el = imgRef.current;
+    return () => {
+      if (el) {
+        el.src = '';
+      }
+    };
+  }, []);
+
   if (!page) return null;
   const imgSrc = page.inpaintedUrl || page.originalUrl;
   const w = Math.max(1, page.width || 800);
@@ -28,6 +38,7 @@ function PagePreviewSurface({ page, maxHeightClass = 'max-h-[calc(100vh-88px)]',
     >
       {imgSrc ? (
         <img
+          ref={imgRef}
           src={imgSrc}
           alt={page.filename || 'Page preview'}
           className={`block w-full h-full object-contain ${maxHeightClass}`}
@@ -191,7 +202,7 @@ export default function ReadingPreviewModal({
       aria-label="Reading Preview"
     >
       {/* Floating compact top bar */}
-      <div className="h-12 shrink-0 px-4 flex items-center justify-between border-b border-white/10 bg-neutral-950/80 backdrop-blur">
+      <div className="h-12 shrink-0 px-4 flex items-center justify-between border-b border-white/10 bg-neutral-950/95">
         <div className="flex items-center gap-2 text-xs text-slate-300">
           <span className="font-semibold text-white">Reading Preview</span>
           <span className="text-slate-500">|</span>

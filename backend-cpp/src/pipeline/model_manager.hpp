@@ -160,6 +160,13 @@ public:
     std::optional<ResolvedPaddleOcrVlGguf> resolve_paddleocr_vl_gguf() const;
     std::optional<RapidOcrPaths> resolve_rapidocr_paths(const std::string& language = "zh") const;
 
+    // Upscaler model discovery & resolution (`./models/upscale/*.onnx`)
+    nlohmann::json list_upscale_models_json() const;
+    std::optional<std::filesystem::path> resolve_upscale_model(
+        const std::string& model_id_or_filename,
+        const std::string& preferred_role = "bw",
+        std::string* resolved_id_out = nullptr) const;
+
     // Offline readiness & SPEC.md Section 5.5 status payload
     bool is_all_ready() const;
     nlohmann::json get_status_json() const;

@@ -107,6 +107,10 @@ std::vector<std::string> get_ordered_execution_providers(bool force_cpu = false)
 std::string get_primary_execution_provider(bool force_cpu = false);
 std::string backend_slug_from_provider(const std::string& execution_provider);
 
+// Physical-core CPU thread cap & consistent ONNX Runtime SessionOptions setup.
+int recommended_cpu_intra_op_threads() noexcept;
+void configure_session_options(Ort::SessionOptions& opts, bool is_gpu_session = false) noexcept;
+
 // Safely appends CUDA or DirectML provider to `opts`. Returns false on any failure
 // so caller can fall back to the next provider (ultimately CPUExecutionProvider).
 bool append_gpu_execution_provider(

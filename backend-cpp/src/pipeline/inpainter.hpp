@@ -58,6 +58,7 @@ struct InpaintResult {
 class LamaInpainter {
 public:
     static constexpr int kTileSize = 512;
+    static constexpr size_t kMaxInpaintBatch = 4;
 
     explicit LamaInpainter(const ModelManager& model_manager);
 
@@ -124,6 +125,14 @@ public:
     void unload();
     bool is_loaded() const noexcept { return cached_session_.has_value() || cached_aot_session_.has_value(); }
 
+    // Execute LaMa ONNX on a mini-batch of up to `kMaxInpaintBatch` 512x512 tiles
+    // with automatic transparent fallback to single-tile `B = 1` on static shapes or OOM.
+    std::vector<std::vector<uint8_t>> run_tiles_512_batched(
+        const std::vector<const uint8_t*>& tile_rgbs,
+        const std::vector<const uint8_t*>& tile_masks,
+        const ResolvedLamaModel& resolved,
+        bool force_cpu);
+
 private:
     OrtSessionHandle& ensure_session(const ResolvedLamaModel& resolved, bool force_cpu);
     OrtSessionHandle& ensure_aot_session(const ResolvedAotModel& resolved, bool force_cpu);
@@ -172,9 +181,19 @@ private:
     std::optional<OrtSessionHandle> cached_session_;
     std::filesystem::path cached_model_path_;
     bool cached_force_cpu_ = false;
+    bool cached_supports_dynamic_batch_ = false;
     std::optional<OrtSessionHandle> cached_aot_session_;
     std::filesystem::path cached_aot_path_;
     bool cached_aot_force_cpu_ = false;
+    bool cached_aot_supports_dynamic_batch_ = false;
+    std::vector<float> batch_img_scratch_;
+    std::vector<float> batch_mask_scratch_;
+    std::vector<uint8_t> roi_tile_rgb_;
+    std::vector<uint8_t> roi_tile_mask_;
+    std::vector<uint8_t> roi_resized_rgb_;
+    std::vector<uint8_t> roi_resized_mask_;
+    std::vector<uint8_t> roi_inpainted_512_;
+    std::vector<uint8_t> roi_restored_;
 };
 
 }  // namespace mangaflow::pipeline

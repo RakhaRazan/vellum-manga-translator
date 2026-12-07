@@ -71,12 +71,30 @@ export function loadPersistedQueueItems() {
   }
 }
 
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+export function sanitizeWindowsFilename(name, fallback = 'export') {
+  let clean = String(name ?? '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/[\s.]+$/g, '')
+    .trim();
+  if (!clean || WINDOWS_RESERVED_NAME_RE.test(clean)) {
+    clean = clean ? `_${clean}` : fallback;
+  }
+  if (clean.length > 180) {
+    clean = clean.slice(0, 180).replace(/[\s.]+$/g, '') || fallback;
+  }
+  return clean;
+}
+
 export function formatBatchExportFilename(pattern, stem, ext) {
   const cleanStem = String(stem || 'vellum').trim() || 'vellum';
   const rawPattern = String(pattern || '{name}').trim() || '{name}';
   let out = rawPattern.replace(/\{name\}/gi, cleanStem);
   out = out.replace(/\.(cbz|pdf)$/i, '');
-  return `${out}.${ext}`;
+  const safeStem = sanitizeWindowsFilename(out, 'export');
+  return `${safeStem}.${ext}`;
 }
 
 export async function pickNativeSavePath(apiBaseUrl, { defaultName, defaultExt, title } = {}) {
@@ -269,5 +287,119 @@ export async function fetchWithRetry(url, init = {}, { retries = 1, signal, isCa
     });
   }
   throw new Error(lastErrDetail || 'Request failed');
+}
+
+// -----------------------------------------------------------------------------
+// v3.2.0 Native ONNX Upscaler API Helpers
+// -----------------------------------------------------------------------------
+
+function normalizeApiBase(apiBaseUrl) {
+  return String(apiBaseUrl || '').replace(/\/+$/, '');
+}
+
+export async function fetchUpscaleModels(apiBaseUrl = '') {
+  const base = normalizeApiBase(apiBaseUrl);
+  const resp = await fetch(`${base}/api/upscale/models`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch upscale models (HTTP ${resp.status})`);
+  }
+  return resp.json();
+}
+
+export async function runStageUpscale(payload, { apiBaseUrl = '', signal } = {}) {
+  const base = normalizeApiBase(apiBaseUrl);
+  const resp = await fetch(`${base}/api/stage/upscale`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {}),
+    signal,
+  });
+  if (!resp.ok) {
+    let detail = `Upscale failed (HTTP ${resp.status})`;
+    try {
+      const err = await resp.json();
+      if (err?.detail) detail = err.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return resp.json();
+}
+
+export async function inspectUpscaleSource(path, { apiBaseUrl = '', preset, smartSkip } = {}) {
+  const base = normalizeApiBase(apiBaseUrl);
+  const resp = await fetch(`${base}/api/upscale/inspect-source`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      path,
+      ...(preset ? { preset } : {}),
+      ...(smartSkip !== undefined ? { smart_skip: Boolean(smartSkip) } : {}),
+    }),
+  });
+  if (!resp.ok) {
+    throw new Error(`Source inspection failed (HTTP ${resp.status})`);
+  }
+  return resp.json();
+}
+
+export async function startUpscaleArchiveJob(payload, { apiBaseUrl = '' } = {}) {
+  const base = normalizeApiBase(apiBaseUrl);
+  const resp = await fetch(`${base}/api/upscale/archive-stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {}),
+  });
+  if (!resp.ok) {
+    let detail = `Failed to start archive upscale job (HTTP ${resp.status})`;
+    try {
+      const err = await resp.json();
+      if (err?.detail) detail = err.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return resp.json();
+}
+
+export async function getUpscaleJobStatus(jobId, { apiBaseUrl = '' } = {}) {
+  const base = normalizeApiBase(apiBaseUrl);
+  const resp = await fetch(`${base}/api/upscale/job/${encodeURIComponent(jobId)}`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch upscale job status (HTTP ${resp.status})`);
+  }
+  return resp.json();
+}
+
+export async function controlUpscaleJob(jobId, action, { apiBaseUrl = '' } = {}) {
+  const base = normalizeApiBase(apiBaseUrl);
+  const resp = await fetch(
+    `${base}/api/upscale/job/${encodeURIComponent(jobId)}/${encodeURIComponent(action)}`,
+    { method: 'POST' }
+  );
+  if (!resp.ok) {
+    throw new Error(`Failed to ${action} upscale job (HTTP ${resp.status})`);
+  }
+  return resp.json();
+}
+
+export async function unloadPipelineStage(stage, { apiBaseUrl = '' } = {}) {
+  const base = normalizeApiBase(apiBaseUrl);
+  try {
+    const resp = await fetch(`${base}/api/system/unload-stage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stage }),
+    });
+    return resp.ok ? await resp.json() : null;
+  } catch {
+    return null;
+  }
 }
 

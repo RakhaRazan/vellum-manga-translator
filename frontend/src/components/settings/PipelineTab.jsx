@@ -21,6 +21,16 @@ import {
   StageHardwareBadge,
 } from './SettingsPrimitives.jsx';
 
+const CLEAN_OCR_LABELS = {
+  auto: 'Auto (Language Router)',
+  'paddleocr-vl-1.6': 'PaddleOCR-VL 1.6 · VLM Multi-Lang',
+  'paddleocr-vl-gguf': 'PaddleOCR-VL 1.6 · VLM Multi-Lang',
+  'manga-ocr': 'Manga OCR · Japanese',
+  'baberu-ocr': 'Baberu OCR · JA/ZH/EN',
+  'hayai-ocr': 'Hayai OCR · Multi-Lang',
+  'rapidocr-ppocrv4': 'RapidOCR PP-OCRv4 · KO/ZH',
+};
+
 export default function PipelineTab({ ctx }) {
   const {
     viewLayers,
@@ -458,7 +468,7 @@ export default function PipelineTab({ ctx }) {
                           >
                             {ocrModelOptions.map((opt) => (
                               <option key={opt.id} value={opt.id}>
-                                {opt.label}
+                                {CLEAN_OCR_LABELS[opt.id] || opt.label}
                               </option>
                             ))}
                           </select>
@@ -772,13 +782,13 @@ export default function PipelineTab({ ctx }) {
                         id: 'hybrid',
                         label: 'Smart Hybrid',
                         badge: 'Recommended',
-                        desc: 'Runs detection and cleanup on GPU, and text reading on CPU. Saves GPU memory for local AI models.',
+                        desc: 'Runs detection and cleanup on GPU while offloading OCR to multi-core CPUs when running heavy local LLMs concurrently.',
                         icon: Cpu,
                       },
                       {
                         id: 'force_gpu',
                         label: 'Full GPU',
-                        desc: 'Runs all stages on your GPU for maximum speed. Best if you have plenty of GPU memory.',
+                        desc: 'Ideal for weaker CPUs — pairs with Stage-First to keep all vision models on GPU sequentially without VRAM collisions.',
                         icon: Sparkles,
                       },
                       {
@@ -1023,7 +1033,7 @@ export default function PipelineTab({ ctx }) {
                           Auto-Unload VRAM After Each Stage
                         </label>
                         <p className="text-[11px] text-studio-text-muted">
-                          Immediately releases and resets ONNX Runtime sessions after Detect, OCR, and LaMa so idle VRAM and memory stay near zero.
+                          Immediately releases and resets ONNX Runtime sessions after Detect, OCR, and Inpaint so idle VRAM and memory stay near zero.
                         </p>
                       </div>
                       <ToggleSwitch

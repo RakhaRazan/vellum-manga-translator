@@ -813,7 +813,7 @@ json extract_multipart_translation_overrides(const httplib::Request& req) {
 }
 
 void apply_cors_headers(httplib::Response& res) {
-    res.set_header("Access-Control-Allow-Origin", "*");
+    // Access-Control-Allow-Origin is reflected strictly for loopback origins in server post-routing handler
     res.set_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
     res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept");
 }

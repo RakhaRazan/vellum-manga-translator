@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Keyboard, X } from 'lucide-react';
 
 export const DEFAULT_SHORTCUTS = {
@@ -38,6 +38,8 @@ export default function ShortcutsModal({ isOpen, onClose, shortcuts = DEFAULT_SH
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen, onClose]);
 
+  const backdropMouseDownRef = useRef(false);
+
   if (!isOpen) return null;
 
   const merged = { ...DEFAULT_SHORTCUTS, ...(shortcuts || {}) };
@@ -48,7 +50,15 @@ export default function ShortcutsModal({ isOpen, onClose, shortcuts = DEFAULT_SH
       role="dialog"
       aria-modal="true"
       aria-label="Keyboard Shortcuts"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropMouseDownRef.current && e.target === e.currentTarget) {
+          onClose?.();
+        }
+        backdropMouseDownRef.current = false;
+      }}
     >
       <div
         className="w-full max-w-md rounded-studio-md border border-studio-border bg-studio-panel shadow-2xl overflow-hidden"

@@ -24,10 +24,10 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kCtdFile = "comictextdetector.pt.onnx";
+constexpr const char* kCtdFile = "comic-text-detector/comictextdetector.pt.onnx";
 
-constexpr const char* kLamaMangaFile = "lama_manga.onnx";
-constexpr const char* kLamaFallbackFile = "lama_fp32.onnx";
+constexpr const char* kLamaMangaFile = "lama-manga/lama_manga.onnx";
+constexpr const char* kLamaFallbackFile = "lama-fp32/lama_fp32.onnx";
 
 constexpr const char* kMangaOcrEncoderFile = "manga-ocr/encoder_model.onnx";
 constexpr const char* kMangaOcrDecoderFile = "manga-ocr/decoder_model.onnx";
@@ -142,7 +142,7 @@ const std::vector<StandardModelSpec>& standard_download_specs() {
             "comic_text_detector",
             "mayocream/comic-text-detector-onnx",
             "comic-text-detector.onnx",
-            "comictextdetector.pt.onnx",
+            "comic-text-detector/comictextdetector.pt.onnx",
             94'662'990ULL,
             50'000'000ULL,
         },
@@ -151,7 +151,7 @@ const std::vector<StandardModelSpec>& standard_download_specs() {
             "lama_inpaint",
             "Carve/LaMa-ONNX",
             "lama_fp32.onnx",
-            "lama_fp32.onnx",
+            "lama-fp32/lama_fp32.onnx",
             208'049'867ULL,
             100'000'000ULL,
         },
@@ -196,54 +196,38 @@ const std::vector<StandardModelSpec>& standard_download_specs() {
             585'540ULL,
             100'000ULL,
         },
-        // 4. Japanese Manga OCR fallback weights (kha-white/manga-ocr-base)
+        // 4. Native ONNX Upscaler models (v3.2.0)
         {
-            "manga_ocr",
-            "kha-white/manga-ocr-base",
-            "config.json",
-            "manga-ocr-base/config.json",
-            75'610ULL,
-            100ULL,
+            "upscale-bw-2x",
+            "Thanawanit/Upscale",
+            "Silicon_2x.onnx",
+            "upscale/ani4kv2-2x/Ani4Kv2_2x.onnx",
+            1'388'907ULL,
+            1'048'576ULL,
         },
         {
-            "manga_ocr",
-            "kha-white/manga-ocr-base",
-            "preprocessor_config.json",
-            "manga-ocr-base/preprocessor_config.json",
-            228ULL,
-            50ULL,
+            "upscale-color-2x",
+            "Thanawanit/Upscale",
+            "Silicon_2x.onnx",
+            "upscale/balanced-2x/Balanced_2x.onnx",
+            1'388'907ULL,
+            1'048'576ULL,
         },
         {
-            "manga_ocr",
-            "kha-white/manga-ocr-base",
-            "special_tokens_map.json",
-            "manga-ocr-base/special_tokens_map.json",
-            112ULL,
-            20ULL,
+            "upscale-bw-uniscale",
+            "huggingworld/onnx-image-models",
+            "4x-UniScale-Balanced%20%5B72000g%5D.onnx",
+            "upscale/4x-uniscale-balanced/4x-UniScale-Balanced.onnx",
+            66'938'049ULL,
+            1'048'576ULL,
         },
         {
-            "manga_ocr",
-            "kha-white/manga-ocr-base",
-            "tokenizer_config.json",
-            "manga-ocr-base/tokenizer_config.json",
-            486ULL,
-            50ULL,
-        },
-        {
-            "manga_ocr",
-            "kha-white/manga-ocr-base",
-            "vocab.txt",
-            "manga-ocr-base/vocab.txt",
-            24'130ULL,
-            1'000ULL,
-        },
-        {
-            "manga_ocr",
-            "kha-white/manga-ocr-base",
-            "pytorch_model.bin",
-            "manga-ocr-base/pytorch_model.bin",
-            444'135'113ULL,
-            400'000'000ULL,
+            "upscale-color-realesrgan-anime",
+            "deepghs/imgutils-models",
+            "real_esrgan/RealESRGAN_x4plus_anime_6B.onnx",
+            "upscale/realesrgan-x4plus-anime-6b/RealESRGAN_x4plus_anime_6B.onnx",
+            17'906'556ULL,
+            1'048'576ULL,
         },
     };
     return kSpecs;
@@ -420,19 +404,30 @@ bool run_subprocess_capture(
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
 
-    HANDLE read_pipe = nullptr;
-    HANDLE write_pipe = nullptr;
-    if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+    struct ScopedWinHandle {
+        HANDLE h = nullptr;
+        void reset(HANDLE nh = nullptr) {
+            if (h && h != INVALID_HANDLE_VALUE) {
+                CloseHandle(h);
+            }
+            h = nh;
+        }
+        ~ScopedWinHandle() { reset(); }
+    };
+
+    ScopedWinHandle read_pipe;
+    ScopedWinHandle write_pipe;
+    if (!CreatePipe(&read_pipe.h, &write_pipe.h, &sa, 0)) {
         error_out = "CreatePipe failed (Win32 error " + std::to_string(GetLastError()) + ")";
         return false;
     }
-    SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(read_pipe.h, HANDLE_FLAG_INHERIT, 0);
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = write_pipe;
-    si.hStdError = write_pipe;
+    si.hStdOutput = write_pipe.h;
+    si.hStdError = write_pipe.h;
     si.hStdInput = nullptr;
 
     PROCESS_INFORMATION pi{};
@@ -451,33 +446,31 @@ bool run_subprocess_capture(
         &si,
         &pi);
 
-    CloseHandle(write_pipe);
+    write_pipe.reset();
     if (!created) {
         const DWORD win_err = GetLastError();
-        CloseHandle(read_pipe);
         error_out = "CreateProcessW failed for " + util::path_to_utf8(fs::path(argv[0])) +
                     " (Win32 error " + std::to_string(win_err) + ")";
         return false;
     }
 
+    ScopedWinHandle proc_thread{pi.hThread};
+    ScopedWinHandle proc_handle{pi.hProcess};
+
     constexpr size_t kMaxCapturedOutput = 64ULL * 1024ULL;
     char buf[4096];
     DWORD bytes_read = 0;
-    while (ReadFile(read_pipe, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0) {
+    while (ReadFile(read_pipe.h, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0) {
         if (output_out.size() < kMaxCapturedOutput) {
             const size_t keep = std::min<size_t>(bytes_read, kMaxCapturedOutput - output_out.size());
             output_out.append(buf, keep);
         }
     }
 
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    WaitForSingleObject(proc_handle.h, INFINITE);
     DWORD raw_exit = 1;
-    GetExitCodeProcess(pi.hProcess, &raw_exit);
+    GetExitCodeProcess(proc_handle.h, &raw_exit);
     exit_code_out = static_cast<int>(raw_exit);
-
-    CloseHandle(read_pipe);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
     return true;
 }
 
@@ -823,12 +816,12 @@ json ModelManager::get_pipeline_models_json(const json& active_settings) const {
                  "vellum-det-yolo11m-seg-1024-fp16",
                  "YOLO11m-Seg · High-Speed GPU",
                  "9-class 1024px layout, bubble, panel & SFX segmentation (GPU FP16)",
-                 "vellum-det-yolo11m-seg-1024-fp16.onnx"},
+                 "vellum-det-yolo11m-seg-1024-fp16/vellum-det-yolo11m-seg-1024-fp16.onnx"},
              std::tuple<const char*, const char*, const char*, const char*>{
                  "vellum-det-yolo11m-seg-1024-int8",
                  "YOLO11m-Seg · Lightweight CPU",
                  "9-class 1024px layout, bubble, panel & SFX segmentation (CPU INT8)",
-                 "vellum-det-yolo11m-seg-1024-int8.onnx"}}) {
+                 "vellum-det-yolo11m-seg-1024-int8/vellum-det-yolo11m-seg-1024-int8.onnx"}}) {
         bool installed = false;
         std::string source = "missing";
         std::uintmax_t bytes = 0;
@@ -1292,17 +1285,43 @@ std::optional<fs::path> ModelManager::find_valid_file(
     const std::string& rel_path,
     std::uintmax_t min_valid_bytes,
     std::string* source_out) const {
+    auto try_rel = [&](const fs::path& rel_w) -> std::optional<fs::path> {
+        const fs::path primary = models_dir_ / rel_w;
+        if (is_valid_regular_file(primary, min_valid_bytes)) {
+            if (source_out) *source_out = "persistent_models_dir";
+            return primary;
+        }
+        if (fallback_models_dir_.has_value()) {
+            const fs::path secondary = *fallback_models_dir_ / rel_w;
+            if (is_valid_regular_file(secondary, min_valid_bytes)) {
+                if (source_out) *source_out = "workspace_fallback";
+                return secondary;
+            }
+        }
+        return std::nullopt;
+    };
+
     const fs::path rel_w = util::utf8_to_wide(rel_path);
-    const fs::path primary = models_dir_ / rel_w;
-    if (is_valid_regular_file(primary, min_valid_bytes)) {
-        if (source_out) *source_out = "persistent_models_dir";
-        return primary;
+    if (auto found = try_rel(rel_w); found.has_value()) {
+        return found;
     }
-    if (fallback_models_dir_.has_value()) {
-        const fs::path secondary = *fallback_models_dir_ / rel_w;
-        if (is_valid_regular_file(secondary, min_valid_bytes)) {
-            if (source_out) *source_out = "workspace_fallback";
-            return secondary;
+
+    // Safe read-only fallback for flat drop-in `.onnx` files in `./models/<filename>`
+    // or `./models/upscale/<filename>` when canonical subfolder path is absent.
+    const std::string ext_lower = util::to_lower_ascii(util::path_to_utf8(rel_w.extension()));
+    if (ext_lower == ".onnx" && rel_w.has_parent_path()) {
+        const fs::path fname = rel_w.filename();
+        const std::string rel_lower = util::to_lower_ascii(rel_path);
+        fs::path flat_fallback;
+        if (rel_lower.rfind("upscale/", 0) == 0 && rel_w.parent_path() != fs::path(L"upscale")) {
+            flat_fallback = fs::path(L"upscale") / fname;
+        } else if (rel_lower.rfind("upscale/", 0) != 0) {
+            flat_fallback = fname;
+        }
+        if (!flat_fallback.empty() && flat_fallback != rel_w) {
+            if (auto found = try_rel(flat_fallback); found.has_value()) {
+                return found;
+            }
         }
     }
     return std::nullopt;
@@ -1405,7 +1424,7 @@ std::optional<ResolvedLamaModel> ModelManager::resolve_lama_model(
 
 std::optional<ResolvedAotModel> ModelManager::resolve_aot_model() const {
     std::string src;
-    for (const char* fname : {"aot-inpainting.onnx", "aot_inpainting.onnx"}) {
+    for (const char* fname : {"aot-inpainting/aot-inpainting.onnx", "aot-inpainting/aot_inpainting.onnx"}) {
         if (auto found = find_valid_file(fname, 5'000'000ULL, &src)) {
             return ResolvedAotModel{
                 *found,
@@ -1555,10 +1574,10 @@ json ModelManager::get_status_json() const {
         };
     }
 
-    // 1b. Vellum Detector v2 (YOLO11m-Seg FP16 / INT8 in ./models/)
+    // 1b. Vellum Detector v2 (YOLO11m-Seg FP16 / INT8 in ./models/<model-folder>/)
     for (const auto& [key, fname] : {
-             std::pair<const char*, const char*>{"vellum_det_yolo11m_fp16", "vellum-det-yolo11m-seg-1024-fp16.onnx"},
-             std::pair<const char*, const char*>{"vellum_det_yolo11m_int8", "vellum-det-yolo11m-seg-1024-int8.onnx"}}) {
+             std::pair<const char*, const char*>{"vellum_det_yolo11m_fp16", "vellum-det-yolo11m-seg-1024-fp16/vellum-det-yolo11m-seg-1024-fp16.onnx"},
+             std::pair<const char*, const char*>{"vellum_det_yolo11m_int8", "vellum-det-yolo11m-seg-1024-int8/vellum-det-yolo11m-seg-1024-int8.onnx"}}) {
         std::uintmax_t sz = 0;
         std::string src;
         auto found = find_valid_file(fname, 1024ULL * 1024ULL, &src);
@@ -1577,7 +1596,7 @@ json ModelManager::get_status_json() const {
         };
     }
 
-    // 2. Japanese Manga OCR (`manga_ocr`; satisfied by Koharu ONNX export OR legacy manga-ocr-base)
+    // 2. Japanese Manga OCR (`manga_ocr` ONNX in ./models/manga-ocr/)
     {
         const auto onnx_mocr = resolve_manga_ocr_models();
         json files = json::array();
@@ -1597,25 +1616,8 @@ json ModelManager::get_status_json() const {
             if (is_valid_regular_file(onnx_mocr->vocab_txt, 1ULL, &sz)) actual_bytes += sz;
             files = {kMangaOcrEncoderFile, kMangaOcrDecoderFile, kMangaOcrVocabFile};
         } else {
-            // Check legacy Hugging Face manga-ocr-base files
-            bool legacy_ok = true;
-            for (const auto& spec : standard_download_specs()) {
-                if (std::string(spec.model_key) != "manga_ocr") continue;
-                files.push_back(spec.local_rel_path);
-                std::string fsrc;
-                if (auto found = find_valid_file(spec.local_rel_path, spec.min_valid_bytes, &fsrc)) {
-                    std::uintmax_t sz = 0;
-                    if (is_valid_regular_file(*found, 1ULL, &sz)) actual_bytes += sz;
-                    if (source.empty()) source = fsrc;
-                } else {
-                    legacy_ok = false;
-                    missing.push_back(spec.local_rel_path);
-                }
-            }
-            if (legacy_ok) {
-                installed = true;
-                active_format = "pytorch_legacy";
-            }
+            files = {kMangaOcrEncoderFile, kMangaOcrDecoderFile, kMangaOcrVocabFile};
+            missing = {kMangaOcrEncoderFile, kMangaOcrDecoderFile, kMangaOcrVocabFile};
         }
 
         if (!installed) all_ready = false;
@@ -2030,6 +2032,30 @@ bool ModelManager::download_single_file_winhttp(
         return false;
     }
 
+    // Content guard for binary model files (.onnx / .gguf): reject HTML/XML/JSON error pages
+    const std::string ext_lower = util::to_lower_ascii(util::path_to_utf8(target_path.extension()));
+    if (ext_lower == ".onnx" || ext_lower == ".gguf") {
+        std::ifstream head_ifs(temp_path, std::ios::binary);
+        char head_buf[64] = {};
+        head_ifs.read(head_buf, sizeof(head_buf));
+        const std::streamsize nread = head_ifs.gcount();
+        head_ifs.close();
+        std::string prefix(head_buf, static_cast<size_t>(std::max<std::streamsize>(0, nread)));
+        const std::string trimmed_prefix = util::trim_ascii(prefix);
+        auto starts_with = [&](const char* pat) {
+            return trimmed_prefix.rfind(pat, 0) == 0;
+        };
+        if (starts_with("<!DOCTYPE") || starts_with("<!doctype") ||
+            starts_with("<html") || starts_with("<HTML") ||
+            starts_with("<?xml") || starts_with("{\"error\"") ||
+            starts_with("Entry not found")) {
+            fs::remove(temp_path, ec);
+            error_out = "Downloaded file " + spec.local_rel_path +
+                        " appears to be an HTML/XML/JSON error page instead of a valid binary model.";
+            return false;
+        }
+    }
+
     if (!MoveFileExW(
             temp_path.c_str(),
             target_path.c_str(),
@@ -2139,6 +2165,261 @@ void ModelManager::download_missing_models(const ProgressCallback& on_event) con
         {"offline", false},
         {"message", "All required models downloaded and verified in " + util::path_to_utf8(models_dir_) + "."},
     });
+}
+
+// -----------------------------------------------------------------------------
+// v3.2.0 Upscaler Model Discovery & Resolution (`./models/upscale/*.onnx`)
+// -----------------------------------------------------------------------------
+
+static std::string clean_upscale_model_name(const std::string& filename_or_id) {
+    std::string s = util::trim_ascii(filename_or_id);
+    const std::string lower = util::to_lower_ascii(s);
+    if (lower.size() > 5 && lower.substr(lower.size() - 5) == ".onnx") {
+        s.resize(s.size() - 5);
+    }
+    std::string out;
+    out.reserve(s.size());
+    bool prev_space = true;
+    for (char c : s) {
+        if (c == '_' || c == '-' || c == ' ' || c == '\t') {
+            if (!prev_space) {
+                out.push_back(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push_back(c);
+            prev_space = false;
+        }
+    }
+    if (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+json ModelManager::list_upscale_models_json() const {
+    struct BuiltinUpscaleSpec {
+        const char* id;
+        const char* name;
+        const char* role;
+        const char* rel_path;
+        const char* filename;
+        const char* download_url;
+    };
+    static const std::vector<BuiltinUpscaleSpec> kBuiltins = {
+        {
+            "upscale-bw-2x",
+            "Ani4Kv2 2x",
+            "bw",
+            "upscale/ani4kv2-2x/Ani4Kv2_2x.onnx",
+            "Ani4Kv2_2x.onnx",
+            "https://huggingface.co/Thanawanit/Upscale/resolve/main/Silicon_2x.onnx",
+        },
+        {
+            "upscale-color-2x",
+            "Balanced 2x",
+            "color",
+            "upscale/balanced-2x/Balanced_2x.onnx",
+            "Balanced_2x.onnx",
+            "https://huggingface.co/Thanawanit/Upscale/resolve/main/Silicon_2x.onnx",
+        },
+        {
+            "upscale-color-realesrgan-anime",
+            "RealESRGAN x4plus Anime 6B",
+            "color",
+            "upscale/realesrgan-x4plus-anime-6b/RealESRGAN_x4plus_anime_6B.onnx",
+            "RealESRGAN_x4plus_anime_6B.onnx",
+            "https://huggingface.co/deepghs/imgutils-models/resolve/main/real_esrgan/RealESRGAN_x4plus_anime_6B.onnx",
+        },
+        {
+            "upscale-bw-uniscale",
+            "4x UniScale Balanced",
+            "bw",
+            "upscale/4x-uniscale-balanced/4x-UniScale-Balanced.onnx",
+            "4x-UniScale-Balanced.onnx",
+            "https://huggingface.co/huggingworld/onnx-image-models/resolve/main/4x-UniScale-Balanced%20%5B72000g%5D.onnx",
+        },
+    };
+
+    json items = json::array();
+    std::unordered_set<std::string> seen_filenames;
+
+    for (const auto& spec : kBuiltins) {
+        seen_filenames.insert(util::to_lower_ascii(spec.filename));
+        std::uintmax_t bytes = 0;
+        bool installed = false;
+        json path_val = nullptr;
+        if (auto found = find_valid_file(spec.rel_path, 1'048'576ULL)) {
+            installed = true;
+            is_valid_regular_file(*found, 1ULL, &bytes);
+            path_val = util::path_to_utf8(*found);
+        }
+        items.push_back({
+            {"id", spec.id},
+            {"name", spec.name},
+            {"role", spec.role},
+            {"builtin", true},
+            {"installed", installed},
+            {"size_mb", round_2(static_cast<double>(bytes) / (1024.0 * 1024.0))},
+            {"path", path_val},
+            {"download_url", spec.download_url},
+        });
+    }
+
+    // Dynamically discover custom `./models/upscale/*/*.onnx` (named subfolders) AND `./models/upscale/*.onnx` (flat drop-ins)
+    std::vector<fs::path> dirs_to_scan = {models_dir_ / L"upscale"};
+    if (fallback_models_dir_.has_value()) {
+        dirs_to_scan.push_back(*fallback_models_dir_ / L"upscale");
+    }
+    auto scan_custom_onnx_file = [&](const fs::path& file_path) {
+        std::error_code f_ec;
+        if (!fs::is_regular_file(file_path, f_ec) || f_ec) return;
+        const std::string ext = util::to_lower_ascii(util::path_to_utf8(file_path.extension()));
+        if (ext != ".onnx") return;
+        const std::string fname = util::path_to_utf8(file_path.filename());
+        const std::string fname_lower = util::to_lower_ascii(fname);
+        if (seen_filenames.count(fname_lower)) return;
+        const auto sz = fs::file_size(file_path, f_ec);
+        if (f_ec || sz < 1024ULL) return;
+        seen_filenames.insert(fname_lower);
+
+        std::string role = "custom";
+        if (fname_lower.find("manga") != std::string::npos ||
+            fname_lower.find("bw") != std::string::npos ||
+            fname_lower.find("uniscale") != std::string::npos ||
+            fname_lower.find("2x") != std::string::npos) {
+            role = "bw";
+        } else if (fname_lower.find("illust") != std::string::npos ||
+                   fname_lower.find("color") != std::string::npos ||
+                   fname_lower.find("anime") != std::string::npos) {
+            role = "color";
+        }
+        items.push_back({
+            {"id", fname},
+            {"name", clean_upscale_model_name(fname)},
+            {"role", role},
+            {"builtin", false},
+            {"installed", true},
+            {"size_mb", round_2(static_cast<double>(sz) / (1024.0 * 1024.0))},
+            {"path", util::path_to_utf8(file_path)},
+        });
+    };
+    for (const auto& dir : dirs_to_scan) {
+        std::error_code ec;
+        if (!fs::is_directory(dir, ec) || ec) continue;
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (ec) break;
+            std::error_code f_ec;
+            if (entry.is_directory(f_ec) && !f_ec) {
+                std::error_code sub_ec;
+                for (const auto& sub_entry : fs::directory_iterator(entry.path(), sub_ec)) {
+                    if (sub_ec) break;
+                    scan_custom_onnx_file(sub_entry.path());
+                }
+            } else if (entry.is_regular_file(f_ec) && !f_ec) {
+                scan_custom_onnx_file(entry.path());
+            }
+        }
+    }
+
+    return {
+        {"models", std::move(items)},
+        {"active_provider", get_primary_provider(/*force_cpu=*/false)},
+        {"upscale_dir", util::path_to_utf8(models_dir_ / L"upscale")},
+    };
+}
+
+std::optional<fs::path> ModelManager::resolve_upscale_model(
+    const std::string& model_id_or_filename,
+    const std::string& preferred_role,
+    std::string* resolved_id_out) const {
+    const std::string req = util::trim_ascii(model_id_or_filename);
+    const std::string req_lower = util::to_lower_ascii(req);
+
+    auto try_builtin = [&](const std::string& id, const char* rel) -> std::optional<fs::path> {
+        if (auto found = find_valid_file(rel, 1'048'576ULL)) {
+            if (resolved_id_out) *resolved_id_out = id;
+            return found;
+        }
+        return std::nullopt;
+    };
+
+    if (req_lower == "upscale-bw-2x" || req_lower == "ani4kv2_2x.onnx") {
+        if (auto p = try_builtin("upscale-bw-2x", "upscale/ani4kv2-2x/Ani4Kv2_2x.onnx")) {
+            return p;
+        }
+    }
+    if (req_lower == "upscale-bw-uniscale" || req_lower == "4x-uniscale-balanced.onnx") {
+        if (auto p = try_builtin("upscale-bw-uniscale", "upscale/4x-uniscale-balanced/4x-UniScale-Balanced.onnx")) {
+            return p;
+        }
+    }
+    if (req_lower == "upscale-color-2x" || req_lower == "balanced_2x.onnx") {
+        if (auto p = try_builtin("upscale-color-2x", "upscale/balanced-2x/Balanced_2x.onnx")) {
+            return p;
+        }
+    }
+    if (req_lower == "upscale-color-realesrgan-anime" || req_lower == "realesrgan_x4plus_anime_6b.onnx") {
+        if (auto p = try_builtin("upscale-color-realesrgan-anime", "upscale/realesrgan-x4plus-anime-6b/RealESRGAN_x4plus_anime_6B.onnx")) {
+            return p;
+        }
+    }
+
+    // Try exact custom filename in upscale/*/<req> or upscale/<req>
+    if (!req.empty() && req.find("..") == std::string::npos &&
+        req.find('/') == std::string::npos && req.find('\\') == std::string::npos) {
+        const std::string rel = "upscale/" + req;
+        if (auto found = find_valid_file(rel, 1024ULL)) {
+            if (resolved_id_out) *resolved_id_out = req;
+            return found;
+        }
+        for (const auto& base : {models_dir_, fallback_models_dir_.value_or(fs::path{})}) {
+            if (base.empty()) continue;
+            std::error_code ec;
+            const fs::path up_dir = base / L"upscale";
+            if (!fs::is_directory(up_dir, ec) || ec) continue;
+            for (const auto& entry : fs::directory_iterator(up_dir, ec)) {
+                if (ec) break;
+                std::error_code d_ec;
+                if (!entry.is_directory(d_ec) || d_ec) continue;
+                const fs::path candidate = entry.path() / util::utf8_to_wide(req);
+                if (is_valid_regular_file(candidate, 1024ULL)) {
+                    if (resolved_id_out) *resolved_id_out = req;
+                    return candidate;
+                }
+            }
+        }
+    }
+
+    // Fallback to preferred role built-in
+    if (preferred_role == "bw") {
+        if (auto p = try_builtin("upscale-bw-2x", "upscale/ani4kv2-2x/Ani4Kv2_2x.onnx")) return p;
+        if (auto p = try_builtin("upscale-bw-uniscale", "upscale/4x-uniscale-balanced/4x-UniScale-Balanced.onnx")) return p;
+    } else {
+        if (auto p = try_builtin("upscale-color-2x", "upscale/balanced-2x/Balanced_2x.onnx")) return p;
+        if (auto p = try_builtin("upscale-color-realesrgan-anime", "upscale/realesrgan-x4plus-anime-6b/RealESRGAN_x4plus_anime_6B.onnx")) return p;
+    }
+
+    // Fallback to any installed .onnx in models/upscale/*/*.onnx or models/upscale/*.onnx
+    for (const auto& base : {models_dir_, fallback_models_dir_.value_or(fs::path{})}) {
+        if (base.empty()) continue;
+        const fs::path up_dir = base / L"upscale";
+        std::error_code ec;
+        if (fs::is_directory(up_dir, ec) && !ec) {
+            for (const auto& entry : fs::directory_iterator(up_dir, ec)) {
+                if (ec) break;
+                std::error_code d_ec;
+                if (!entry.is_directory(d_ec) || d_ec) continue;
+                if (auto found = find_first_with_ext(entry.path(), ".onnx", 1024ULL)) {
+                    if (resolved_id_out) *resolved_id_out = util::path_to_utf8(found->filename());
+                    return found;
+                }
+            }
+        }
+        if (auto found = find_first_with_ext(up_dir, ".onnx", 1024ULL)) {
+            if (resolved_id_out) *resolved_id_out = util::path_to_utf8(found->filename());
+            return found;
+        }
+    }
+    return std::nullopt;
 }
 
 }  // namespace mangaflow::pipeline

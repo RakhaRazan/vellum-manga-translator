@@ -71,8 +71,16 @@ std::string to_lower_ascii(std::string s) {
 }
 
 std::string read_preferred_backend_from_settings(const std::wstring& root_dir) {
-    const std::wstring settings_path = root_dir + L"\\settings.json";
+    std::wstring settings_path = root_dir + L"\\settings.json";
     std::ifstream ifs(settings_path, std::ios::binary);
+    if (!ifs.is_open()) {
+        wchar_t local_app[MAX_PATH] = {};
+        const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            settings_path = std::wstring(local_app, n) + L"\\Vellum\\settings.json";
+            ifs.open(settings_path, std::ios::binary);
+        }
+    }
     if (!ifs.is_open()) {
         return "auto";
     }

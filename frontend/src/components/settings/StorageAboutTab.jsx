@@ -19,11 +19,12 @@ export default function StorageAboutTab({ ctx }) {
   const [feedback, setFeedback] = useState(null);
   const importInputRef = useRef(null);
 
+  const baseUrl = apiBaseUrl || '';
+
   const loadStats = useCallback(async () => {
-    if (!apiBaseUrl) return;
     setLoading(true);
     try {
-      const resp = await fetch(`${apiBaseUrl}/api/storage/stats`);
+      const resp = await fetch(`${baseUrl}/api/storage/stats`);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = await resp.json();
       setStats(json);
@@ -32,7 +33,7 @@ export default function StorageAboutTab({ ctx }) {
     } finally {
       setLoading(false);
     }
-  }, [apiBaseUrl]);
+  }, [baseUrl]);
 
   useEffect(() => {
     loadStats();
@@ -116,13 +117,13 @@ export default function StorageAboutTab({ ctx }) {
   };
 
   const buckets = [
-    ['Cache', stats?.cache_bytes ?? stats?.cache?.bytes ?? 0],
-    ['Projects Cache', stats?.projects_cache_bytes ?? stats?.projects_cache?.bytes ?? 0],
-    ['Models', stats?.models_bytes ?? stats?.models?.bytes ?? 0],
-    ['Release', stats?.release_bytes ?? stats?.release?.bytes ?? 0],
+    ['Cache', Number(stats?.cache_bytes ?? stats?.dirs?.cache?.bytes ?? stats?.cache?.bytes ?? 0) || 0],
+    ['Projects Cache', Number(stats?.projects_cache_bytes ?? stats?.dirs?.projects_cache?.bytes ?? stats?.projects_cache?.bytes ?? 0) || 0],
+    ['Models', Number(stats?.models_bytes ?? stats?.dirs?.models?.bytes ?? stats?.models?.bytes ?? 0) || 0],
+    ['Release', Number(stats?.release_bytes ?? stats?.dirs?.release?.bytes ?? stats?.release?.bytes ?? 0) || 0],
   ];
-  const rawTotalBytes =
-    stats?.total_bytes ?? buckets.reduce((acc, [, v]) => acc + Number(v || 0), 0);
+  const sumBuckets = buckets.reduce((acc, [, v]) => acc + Number(v || 0), 0);
+  const rawTotalBytes = Number(stats?.total_bytes ?? sumBuckets) || sumBuckets;
   const totalBytesForPct = Math.max(1, rawTotalBytes);
 
   return (
@@ -131,7 +132,7 @@ export default function StorageAboutTab({ ctx }) {
         <div className="flex items-center gap-2">
           <span className="text-xs font-semibold text-studio-text">Vellum</span>
           <span className="px-1.5 py-0.5 rounded bg-studio-accent/15 text-studio-accent font-mono text-[10px] font-semibold">
-            v3.1.0
+            v3.2.0
           </span>
         </div>
         <span className="text-[11px] font-mono text-studio-text-muted">

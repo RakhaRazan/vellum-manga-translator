@@ -5,6 +5,9 @@ import {
 } from '../utils/canvasMathOps.js';
 
 export const MAX_HISTORY_STEPS = 30;
+export const DEFAULT_UPSCALE_BW_MODEL = 'upscale-bw-2x';
+export const DEFAULT_UPSCALE_COLOR_MODEL = 'upscale-color-2x';
+export const DEFAULT_UPSCALE_TILE_SIZE = 256;
 export const getHistoryCap = (pages) =>
   Array.isArray(pages) && pages.length > 200 ? 10 : MAX_HISTORY_STEPS;
 export const THEME_STORAGE_KEY = 'vellum.theme';
@@ -861,6 +864,24 @@ export const DEFAULT_PIPELINE_CONFIG = {
   autoDeskewScans: false,
   autoMaskFuriganaOcr: true,
   skipBlankPages: true,
+  // v3.2.0 Native ONNX Upscaler settings
+  upscaleMode: 'off',
+  upscalePreset: 'commercial',
+  upscaleModelRouting: 'auto',
+  upscaleBwModel: 'upscale-bw-2x',
+  upscaleColorModel: 'upscale-color-2x',
+  upscaleSmartSkip: true,
+  upscaleFormat: 'jpeg',
+  upscaleQuality: 90,
+  upscaleAutoGrayscale: true,
+  upscaleZeroChroma: true,
+  upscaleTileSize: 512,
+  upscaleAutoLevels: false,
+  upscaleDemoire: false,
+  upscaleAutoCrop: false,
+  upscaleSplitSpreads: false,
+  upscaleJoinSpreads: false,
+  upscaleTargetVolumeMb: 0,
 };
 
 function computeBoxIntersectionArea(a, b) {
@@ -1381,13 +1402,47 @@ function createHistorySnapshot(pages, activePageId, selectedLayerIds) {
   };
 }
 
+const PAGE_BLOB_URL_FIELDS = [
+  'originalUrl',
+  'rawUrl',
+  'cleanedUrl',
+  'cleanedImageUrl',
+  'inpaintedUrl',
+  'inpaintedImageUrl',
+  'cleanedImage',
+  'inpaintedImage',
+  'upscaledCleanUrl',
+  'preUpscaleUrl',
+  'thumbUrl',
+];
+
+function safeRevokeBlobUrl(url) {
+  if (
+    typeof url !== 'string' ||
+    !url.startsWith('blob:') ||
+    typeof URL === 'undefined' ||
+    typeof URL.revokeObjectURL !== 'function'
+  ) {
+    return;
+  }
+  try {
+    URL.revokeObjectURL(url);
+  } catch {
+    // ignore
+  }
+}
+
 function revokeUnusedBlobUrls(prevPages = [], nextPages = [], history = null) {
   if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
   const activeUrls = new Set();
   const collect = (list) => {
     for (const p of list || []) {
-      if (typeof p?.originalUrl === 'string' && p.originalUrl.startsWith('blob:')) {
-        activeUrls.add(p.originalUrl);
+      if (!p) continue;
+      for (const field of PAGE_BLOB_URL_FIELDS) {
+        const u = p[field];
+        if (typeof u === 'string' && u.startsWith('blob:')) {
+          activeUrls.add(u);
+        }
       }
     }
   };
@@ -1396,16 +1451,14 @@ function revokeUnusedBlobUrls(prevPages = [], nextPages = [], history = null) {
     for (const snap of history.past || []) collect(snap?.pages);
     for (const snap of history.future || []) collect(snap?.pages);
   }
+  const revoked = new Set();
   for (const p of prevPages || []) {
-    if (
-      typeof p?.originalUrl === 'string' &&
-      p.originalUrl.startsWith('blob:') &&
-      !activeUrls.has(p.originalUrl)
-    ) {
-      try {
-        URL.revokeObjectURL(p.originalUrl);
-      } catch {
-        // ignore
+    if (!p) continue;
+    for (const field of PAGE_BLOB_URL_FIELDS) {
+      const u = p[field];
+      if (typeof u === 'string' && u.startsWith('blob:') && !activeUrls.has(u) && !revoked.has(u)) {
+        revoked.add(u);
+        safeRevokeBlobUrl(u);
       }
     }
   }
@@ -1967,6 +2020,16 @@ export const useEditorStore = create((set, get) => ({
     });
   },
 
+  setPageUpscaleOverride: (pageId, override) => {
+    const valid = ['auto', 'force_bw', 'force_color', 'skip'];
+    const nextVal = valid.includes(override) ? override : 'auto';
+    set((state) => ({
+      pages: state.pages.map((p) =>
+        p.id === pageId ? { ...p, upscaleOverride: nextVal } : p
+      ),
+    }));
+  },
+
   splitPageIntoTwo: (pageId, newPages) => {
     if (!Array.isArray(newPages) || newPages.length === 0) return;
     set((state) => {
@@ -2021,6 +2084,7 @@ export const useEditorStore = create((set, get) => ({
         }
       );
 
+      revokeUnusedBlobUrls(state.pages, nextPages, history);
       return { pages: nextPages, history };
     });
   },
@@ -2063,6 +2127,16 @@ export const useEditorStore = create((set, get) => ({
       );
       return { pages: nextPages };
     });
+  },
+
+  setPageUpscaleOverride: (pageId, override) => {
+    const valid = ['auto', 'force_bw', 'force_color', 'skip'];
+    const nextVal = valid.includes(override) ? override : 'auto';
+    set((state) => ({
+      pages: state.pages.map((p) =>
+        p.id === pageId ? { ...p, upscaleOverride: nextVal } : p
+      ),
+    }));
   },
 
   splitPageIntoTwo: (pageId, newPages) => {
@@ -2400,6 +2474,16 @@ export const useEditorStore = create((set, get) => ({
     });
   },
 
+  setPageUpscaleOverride: (pageId, override) => {
+    const valid = ['auto', 'force_bw', 'force_color', 'skip'];
+    const nextVal = valid.includes(override) ? override : 'auto';
+    set((state) => ({
+      pages: state.pages.map((p) =>
+        p.id === pageId ? { ...p, upscaleOverride: nextVal } : p
+      ),
+    }));
+  },
+
   splitPageIntoTwo: (pageId, newPages) => {
     if (!Array.isArray(newPages) || newPages.length === 0) return;
     set((state) => {
@@ -2516,6 +2600,16 @@ export const useEditorStore = create((set, get) => ({
       );
       return { pages: nextPages };
     });
+  },
+
+  setPageUpscaleOverride: (pageId, override) => {
+    const valid = ['auto', 'force_bw', 'force_color', 'skip'];
+    const nextVal = valid.includes(override) ? override : 'auto';
+    set((state) => ({
+      pages: state.pages.map((p) =>
+        p.id === pageId ? { ...p, upscaleOverride: nextVal } : p
+      ),
+    }));
   },
 
   splitPageIntoTwo: (pageId, newPages) => {
@@ -2810,6 +2904,16 @@ export const useEditorStore = create((set, get) => ({
       );
       return { pages: nextPages };
     });
+  },
+
+  setPageUpscaleOverride: (pageId, override) => {
+    const valid = ['auto', 'force_bw', 'force_color', 'skip'];
+    const nextVal = valid.includes(override) ? override : 'auto';
+    set((state) => ({
+      pages: state.pages.map((p) =>
+        p.id === pageId ? { ...p, upscaleOverride: nextVal } : p
+      ),
+    }));
   },
 
   splitPageIntoTwo: (pageId, newPages) => {
@@ -3676,6 +3780,74 @@ export const useEditorStore = create((set, get) => ({
           backendSettings.skip_blank_pages !== undefined
             ? Boolean(backendSettings.skip_blank_pages)
             : state.pipelineConfig.skipBlankPages ?? true,
+        upscaleMode:
+          backendSettings.upscale_mode ??
+          state.pipelineConfig.upscaleMode ??
+          'off',
+        upscalePreset:
+          backendSettings.upscale_preset ??
+          state.pipelineConfig.upscalePreset ??
+          'commercial',
+        upscaleModelRouting:
+          backendSettings.upscale_model_routing ??
+          state.pipelineConfig.upscaleModelRouting ??
+          'auto',
+        upscaleBwModel:
+          backendSettings.upscale_bw_model ??
+          state.pipelineConfig.upscaleBwModel ??
+          DEFAULT_UPSCALE_BW_MODEL,
+        upscaleColorModel:
+          backendSettings.upscale_color_model ??
+          state.pipelineConfig.upscaleColorModel ??
+          DEFAULT_UPSCALE_COLOR_MODEL,
+        upscaleSmartSkip:
+          backendSettings.upscale_smart_skip !== undefined
+            ? Boolean(backendSettings.upscale_smart_skip)
+            : state.pipelineConfig.upscaleSmartSkip ?? true,
+        upscaleFormat:
+          backendSettings.upscale_format ??
+          state.pipelineConfig.upscaleFormat ??
+          'jpeg',
+        upscaleQuality:
+          backendSettings.upscale_quality !== undefined
+            ? Number(backendSettings.upscale_quality)
+            : state.pipelineConfig.upscaleQuality ?? 90,
+        upscaleAutoGrayscale:
+          backendSettings.upscale_auto_grayscale !== undefined
+            ? Boolean(backendSettings.upscale_auto_grayscale)
+            : state.pipelineConfig.upscaleAutoGrayscale ?? true,
+        upscaleZeroChroma:
+          backendSettings.upscale_zero_chroma !== undefined
+            ? Boolean(backendSettings.upscale_zero_chroma)
+            : state.pipelineConfig.upscaleZeroChroma ?? true,
+        upscaleTileSize:
+          backendSettings.upscale_tile_size !== undefined
+            ? Number(backendSettings.upscale_tile_size)
+            : state.pipelineConfig.upscaleTileSize ?? DEFAULT_UPSCALE_TILE_SIZE,
+        upscaleAutoLevels:
+          backendSettings.upscale_auto_levels !== undefined
+            ? Boolean(backendSettings.upscale_auto_levels)
+            : state.pipelineConfig.upscaleAutoLevels ?? false,
+        upscaleDemoire:
+          backendSettings.upscale_demoire !== undefined
+            ? Boolean(backendSettings.upscale_demoire)
+            : state.pipelineConfig.upscaleDemoire ?? false,
+        upscaleAutoCrop:
+          backendSettings.upscale_auto_crop !== undefined
+            ? Boolean(backendSettings.upscale_auto_crop)
+            : state.pipelineConfig.upscaleAutoCrop ?? false,
+        upscaleSplitSpreads:
+          backendSettings.upscale_split_spreads !== undefined
+            ? Boolean(backendSettings.upscale_split_spreads)
+            : state.pipelineConfig.upscaleSplitSpreads ?? false,
+        upscaleJoinSpreads:
+          backendSettings.upscale_join_spreads !== undefined
+            ? Boolean(backendSettings.upscale_join_spreads)
+            : state.pipelineConfig.upscaleJoinSpreads ?? false,
+        upscaleTargetVolumeMb:
+          backendSettings.upscale_target_volume_mb !== undefined
+            ? Number(backendSettings.upscale_target_volume_mb)
+            : state.pipelineConfig.upscaleTargetVolumeMb ?? 0,
       };
 
       const nextPresets =
@@ -3776,6 +3948,23 @@ export const useEditorStore = create((set, get) => ({
       auto_deskew_scans: Boolean(p.autoDeskewScans ?? false),
       auto_mask_furigana_ocr: Boolean(p.autoMaskFuriganaOcr ?? true),
       skip_blank_pages: Boolean(p.skipBlankPages ?? true),
+      upscale_mode: p.upscaleMode || 'off',
+      upscale_preset: p.upscalePreset || 'commercial',
+      upscale_model_routing: p.upscaleModelRouting || 'auto',
+      upscale_bw_model: p.upscaleBwModel || DEFAULT_UPSCALE_BW_MODEL,
+      upscale_color_model: p.upscaleColorModel || DEFAULT_UPSCALE_COLOR_MODEL,
+      upscale_smart_skip: Boolean(p.upscaleSmartSkip ?? true),
+      upscale_format: p.upscaleFormat || 'jpeg',
+      upscale_quality: Math.round(Number(p.upscaleQuality ?? 90)),
+      upscale_auto_grayscale: Boolean(p.upscaleAutoGrayscale ?? true),
+      upscale_zero_chroma: Boolean(p.upscaleZeroChroma ?? true),
+      upscale_tile_size: Number(p.upscaleTileSize ?? DEFAULT_UPSCALE_TILE_SIZE) <= 384 ? 256 : 512,
+      upscale_auto_levels: Boolean(p.upscaleAutoLevels ?? false),
+      upscale_demoire: Boolean(p.upscaleDemoire ?? false),
+      upscale_auto_crop: Boolean(p.upscaleAutoCrop ?? false),
+      upscale_split_spreads: Boolean(p.upscaleSplitSpreads ?? false),
+      upscale_join_spreads: Boolean(p.upscaleJoinSpreads ?? false),
+      upscale_target_volume_mb: Math.max(0, Math.min(100000, Math.round(Number(p.upscaleTargetVolumeMb ?? 0)))),
       font_family: t.fontFamily || formatFontFamilyChain(t.fontFallbackChain),
       font_fallback_chain: [...(t.fontFallbackChain || DEFAULT_FONT_FALLBACK_CHAIN)],
       auto_fit_font_size: Boolean(t.autoFitFontSize),

@@ -10,6 +10,7 @@ import {
   Sparkles,
   Sun,
   Type,
+  Wand2,
 } from 'lucide-react';
 import useEditorStore from '../../store/useEditorStore.js';
 import { formatExecutionProvider } from '../StatusBar.jsx';
@@ -18,10 +19,11 @@ export { formatExecutionProvider };
 export const TABS = [
   { id: 'appearance', label: 'Appearance', icon: Palette, desc: 'Theme, accent & density' },
   { id: 'presets', label: 'Presets', icon: Sparkles, desc: 'Quick comic profiles' },
-  { id: 'pipeline', label: 'Pipeline', icon: Sliders, desc: 'GPU/CPU, detect & LaMa' },
+  { id: 'pipeline', label: 'Pipeline', icon: Sliders, desc: 'GPU/CPU, detect & inpaint' },
   { id: 'providers', label: 'Providers', icon: Server, desc: 'LLM endpoints & keys' },
   { id: 'translation', label: 'Translation', icon: Languages, desc: 'Model, sampling & glossary' },
   { id: 'typesetting', label: 'Typesetting', icon: Type, desc: 'Fonts, fallback & style' },
+  { id: 'upscale', label: 'Upscale', icon: Wand2, desc: 'AI remaster & volume presets' },
   { id: 'storage', label: 'Storage & About', icon: HardDrive, desc: 'Disk usage, cache & backup' },
 ];
 

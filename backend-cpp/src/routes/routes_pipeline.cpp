@@ -296,9 +296,17 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
         const std::string sel_lower = util::to_lower_ascii(det_selector);
 
         auto find_yolo_model = [&](bool prefer_int8) -> std::optional<fs::path> {
-            const std::array<const char*, 2> order = prefer_int8
-                ? std::array<const char*, 2>{"vellum-det-yolo11m-seg-1024-int8.onnx", "vellum-det-yolo11m-seg-1024-fp16.onnx"}
-                : std::array<const char*, 2>{"vellum-det-yolo11m-seg-1024-fp16.onnx", "vellum-det-yolo11m-seg-1024-int8.onnx"};
+            const std::array<const char*, 4> order = prefer_int8
+                ? std::array<const char*, 4>{
+                      "vellum-det-yolo11m-seg-1024-int8/vellum-det-yolo11m-seg-1024-int8.onnx",
+                      "vellum-det-yolo11m-seg-1024-fp16/vellum-det-yolo11m-seg-1024-fp16.onnx",
+                      "vellum-det-yolo11m-seg-1024-int8.onnx",
+                      "vellum-det-yolo11m-seg-1024-fp16.onnx"}
+                : std::array<const char*, 4>{
+                      "vellum-det-yolo11m-seg-1024-fp16/vellum-det-yolo11m-seg-1024-fp16.onnx",
+                      "vellum-det-yolo11m-seg-1024-int8/vellum-det-yolo11m-seg-1024-int8.onnx",
+                      "vellum-det-yolo11m-seg-1024-fp16.onnx",
+                      "vellum-det-yolo11m-seg-1024-int8.onnx"};
             std::vector<fs::path> roots{ctx.model_manager->models_dir()};
             if (ctx.model_manager->fallback_models_dir().has_value()) {
                 roots.push_back(*ctx.model_manager->fallback_models_dir());
@@ -350,28 +358,39 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
         }
 
         try {
+            const std::string rgb_cache_key = AppContext::make_rgb_cache_key(
+                upload.filename, upload.content.data(), upload.content.size());
             int img_w = 0;
             int img_h = 0;
             int img_c = 0;
-            std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> rgb(
-                stbi_load_from_memory(
+            std::vector<uint8_t> cached_rgb;
+            std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> rgb(nullptr, &stbi_image_free);
+            std::vector<uint8_t> wic_rgb;
+            const uint8_t* rgb_ptr = nullptr;
+            if (ctx.get_cached_rgb(rgb_cache_key, cached_rgb, img_w, img_h) &&
+                !cached_rgb.empty() && img_w > 0 && img_h > 0) {
+                rgb_ptr = cached_rgb.data();
+            } else {
+                rgb.reset(stbi_load_from_memory(
                     reinterpret_cast<const stbi_uc*>(upload.content.data()),
                     static_cast<int>(upload.content.size()),
-                    &img_w, &img_h, &img_c, 3),
-                &stbi_image_free);
-            std::vector<uint8_t> wic_rgb;
-            const uint8_t* rgb_ptr = rgb.get();
-            if (!rgb_ptr || img_w <= 0 || img_h <= 0) {
-                rgb.reset();
-                if (util::decode_image_wic(
-                        reinterpret_cast<const uint8_t*>(upload.content.data()),
-                        upload.content.size(),
-                        3,
-                        wic_rgb,
-                        img_w,
-                        img_h) &&
-                    !wic_rgb.empty() && img_w > 0 && img_h > 0) {
-                    rgb_ptr = wic_rgb.data();
+                    &img_w, &img_h, &img_c, 3));
+                rgb_ptr = rgb.get();
+                if (!rgb_ptr || img_w <= 0 || img_h <= 0) {
+                    rgb.reset();
+                    if (util::decode_image_wic(
+                            reinterpret_cast<const uint8_t*>(upload.content.data()),
+                            upload.content.size(),
+                            3,
+                            wic_rgb,
+                            img_w,
+                            img_h) &&
+                        !wic_rgb.empty() && img_w > 0 && img_h > 0) {
+                        rgb_ptr = wic_rgb.data();
+                    }
+                }
+                if (rgb_ptr && img_w > 0 && img_h > 0) {
+                    ctx.put_cached_rgb(rgb_cache_key, rgb_ptr, img_w, img_h);
                 }
             }
             if (!rgb_ptr || img_w <= 0 || img_h <= 0) {
@@ -472,7 +491,7 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             vellum::detector::PageDetectionResult v2_res;
             {
                 std::lock_guard<std::mutex> lock(ctx.inference_mutex);
-                if (pipeline::is_vram_tight()) {
+                if (pipeline::is_vram_tight(1024)) {
                     if (ctx.ocr_engine) ctx.ocr_engine->unload();
                     if (ctx.inpainter) ctx.inpainter->unload();
                 }
@@ -1435,7 +1454,7 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             pipeline::OcrStageResult ocr_res;
             {
                 std::lock_guard<std::mutex> lock(ctx.inference_mutex);
-                if (pipeline::is_vram_tight()) {
+                if (pipeline::is_vram_tight(1024)) {
                     if (ctx.detector) ctx.detector->unload();
                     if (ctx.detector_v2) ctx.detector_v2->unload();
                     if (ctx.inpainter) ctx.inpainter->unload();
@@ -1484,6 +1503,112 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
     };
     server.Post("/api/stage/ocr", handle_stage_ocr);
     server.Post("/api/pipeline/ocr", handle_stage_ocr);
+
+    // Stage 2B: Cross-Page OCR Batch Endpoint (`POST /api/stage/ocr-batch`, max 4 pages)
+    server.Post("/api/stage/ocr-batch", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        const json body = json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object() || !body.contains("pages") || !body["pages"].is_array()) {
+            send_json(res, {{"detail", "Expected JSON object with 'pages' array."}}, 400);
+            return;
+        }
+        const auto& pages_arr = body["pages"];
+        if (pages_arr.empty() || pages_arr.size() > 4) {
+            send_json(res, {{"detail", "'pages' must contain 1 to 4 entries."}}, 400);
+            return;
+        }
+
+        const json current_settings = ctx.settings_manager.load();
+        pipeline::OcrOptions opts;
+        populate_ocr_options_from_settings(opts, current_settings);
+        opts.auto_mask_furigana_ocr = current_settings.value("auto_mask_furigana_ocr", true);
+        if (body.contains("source_lang") && body["source_lang"].is_string()) {
+            opts.source_lang = pipeline::TextDetector::normalize_source_language(body["source_lang"].get<std::string>());
+        }
+        if (body.contains("ocr_model") && body["ocr_model"].is_string()) {
+            const std::string om = util::trim_ascii(body["ocr_model"].get<std::string>());
+            if (!om.empty()) opts.ocr_model = SettingsManager::normalize_ocr_model(om);
+        }
+        if (body.contains("auto_mask_furigana_ocr") && body["auto_mask_furigana_ocr"].is_boolean()) {
+            opts.auto_mask_furigana_ocr = body["auto_mask_furigana_ocr"].get<bool>();
+        }
+        const bool keep_alive = body.value("keep_alive", true);
+        const bool unload_after = body.value("unload_after", false);
+        const bool want_auto_unload = opts.auto_unload;
+        if (keep_alive) opts.auto_unload = false;
+
+        std::vector<std::vector<uint8_t>> page_rgbs(pages_arr.size());
+        std::vector<pipeline::OcrEngine::MultiPageOcrInput> inputs(pages_arr.size());
+
+        try {
+            for (size_t i = 0; i < pages_arr.size(); ++i) {
+                const auto& p = pages_arr[i];
+                if (!p.is_object()) continue;
+                const std::string img_ref = p.value("image_id", p.value("image_url", std::string("")));
+                if (img_ref.empty()) {
+                    send_json(res, {{"detail", "Each page in /api/stage/ocr-batch requires 'image_id' or 'image_url'."}}, 400);
+                    return;
+                }
+                ctx.wait_for_pending_image(img_ref);
+                const std::string norm_id = AppContext::normalize_pending_image_id(img_ref);
+                int w = 0, h = 0;
+                if (!ctx.get_cached_rgb("cache:" + norm_id, page_rgbs[i], w, h)) {
+                    const fs::path img_path = resolve_cached_image_path(img_ref);
+                    const auto file_bytes = util::read_file_bytes(img_path);
+                    if (!file_bytes.has_value() || file_bytes->empty()) {
+                        send_json(res, {{"detail", "Cached image not found for page " + std::to_string(i)}}, 404);
+                        return;
+                    }
+                    page_rgbs[i] = pipeline::LamaInpainter::decode_rgb_from_bytes(
+                        file_bytes->data(), file_bytes->size(), w, h);
+                    ctx.put_cached_rgb("cache:" + norm_id, page_rgbs[i].data(), w, h);
+                }
+                inputs[i].rgb_data = page_rgbs[i].data();
+                inputs[i].width = w;
+                inputs[i].height = h;
+                if (p.contains("blocks")) {
+                    inputs[i].bubbles = pipeline::OcrEngine::parse_bubbles_json(p["blocks"].dump());
+                } else if (p.contains("bboxes")) {
+                    inputs[i].bubbles = pipeline::OcrEngine::parse_bubbles_json(p["bboxes"].dump());
+                }
+            }
+
+            ctx.cancel_pending_unload();
+            std::vector<pipeline::OcrStageResult> batch_out;
+            {
+                std::lock_guard<std::mutex> lock(ctx.inference_mutex);
+                if (pipeline::is_vram_tight(1024)) {
+                    if (ctx.detector) ctx.detector->unload();
+                    if (ctx.detector_v2) ctx.detector_v2->unload();
+                    if (ctx.inpainter) ctx.inpainter->unload();
+                }
+                batch_out = ctx.ocr_engine->recognize_pages_batch(inputs, opts);
+            }
+            if (want_auto_unload) {
+                if (unload_after) ctx.unload_all_sessions();
+                else if (keep_alive) ctx.schedule_deferred_unload(60);
+            }
+
+            json results_json = json::array();
+            for (size_t i = 0; i < batch_out.size(); ++i) {
+                json blocks_json = json::array();
+                for (const auto& blk : batch_out[i].blocks) {
+                    blocks_json.push_back(blk.to_json());
+                }
+                results_json.push_back({
+                    {"page_index", static_cast<int>(i)},
+                    {"source_lang", batch_out[i].source_lang},
+                    {"engine", batch_out[i].engine},
+                    {"ocr_model", batch_out[i].ocr_model},
+                    {"execution_provider", batch_out[i].execution_provider},
+                    {"low_confidence_ocr_ids", batch_out[i].low_confidence_ocr_ids},
+                    {"blocks", std::move(blocks_json)},
+                });
+            }
+            send_json(res, {{"ok", true}, {"results", std::move(results_json)}});
+        } catch (const std::exception& ex) {
+            send_json(res, {{"detail", std::string("OCR batch failed: ") + ex.what()}}, 500);
+        }
+    });
 
     // -------------------------------------------------------------------------
     // Stage 3: Tile-Based LaMa Inpainter (`POST /api/stage/inpaint`, `/api/pipeline/inpaint`)
@@ -1560,18 +1685,24 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             return;
         }
 
+        const std::string rgb_cache_key = AppContext::make_rgb_cache_key(
+            upload.filename, upload.content.data(), upload.content.size());
         int orig_w = 0;
         int orig_h = 0;
         std::vector<uint8_t> rgb_image;
-        try {
-            rgb_image = pipeline::LamaInpainter::decode_rgb_from_bytes(
-                reinterpret_cast<const uint8_t*>(upload.content.data()),
-                upload.content.size(),
-                orig_w,
-                orig_h);
-        } catch (const std::invalid_argument& ex) {
-            send_json(res, {{"detail", ex.what()}}, 400);
-            return;
+        if (!ctx.get_cached_rgb(rgb_cache_key, rgb_image, orig_w, orig_h) ||
+            rgb_image.empty() || orig_w <= 0 || orig_h <= 0) {
+            try {
+                rgb_image = pipeline::LamaInpainter::decode_rgb_from_bytes(
+                    reinterpret_cast<const uint8_t*>(upload.content.data()),
+                    upload.content.size(),
+                    orig_w,
+                    orig_h);
+                ctx.put_cached_rgb(rgb_cache_key, rgb_image.data(), orig_w, orig_h);
+            } catch (const std::invalid_argument& ex) {
+                send_json(res, {{"detail", ex.what()}}, 400);
+                return;
+            }
         }
 
         std::optional<std::vector<std::array<int, 4>>> selected_bboxes;
@@ -1769,7 +1900,7 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             pipeline::InpaintResult inpaint_res;
             {
                 std::lock_guard<std::mutex> lock(ctx.inference_mutex);
-                if (pipeline::is_vram_tight()) {
+                if (pipeline::is_vram_tight(1024)) {
                     if (ctx.detector) ctx.detector->unload();
                     if (ctx.detector_v2) ctx.detector_v2->unload();
                     if (ctx.ocr_engine) ctx.ocr_engine->unload();
@@ -1784,14 +1915,20 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                 }
             }
 
-            const auto png_bytes = pipeline::LamaInpainter::encode_rgb_png(
-                inpaint_res.rgb, inpaint_res.width, inpaint_res.height);
-            const auto [cleaned_id, cleaned_url] = save_inpainted_png_to_cache(png_bytes);
-
-            const std::string image_payload = include_base64
-                ? ("data:image/png;base64," +
-                   util::base64_encode(png_bytes.data(), png_bytes.size()))
-                : cleaned_url;
+            std::string cleaned_id;
+            std::string cleaned_url;
+            std::string image_payload;
+            if (include_base64) {
+                const auto png_bytes = pipeline::LamaInpainter::encode_rgb_png(
+                    inpaint_res.rgb, inpaint_res.width, inpaint_res.height);
+                std::tie(cleaned_id, cleaned_url) = save_inpainted_png_to_cache(png_bytes);
+                image_payload = "data:image/png;base64," +
+                                util::base64_encode(png_bytes.data(), png_bytes.size());
+            } else {
+                std::tie(cleaned_id, cleaned_url) = ctx.enqueue_async_png_to_cache(
+                    std::move(inpaint_res.rgb), inpaint_res.width, inpaint_res.height);
+                image_payload = cleaned_url;
+            }
 
             send_json(res, {
                 {"dimensions", {{"width", inpaint_res.width}, {"height", inpaint_res.height}}},
@@ -2662,9 +2799,17 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             (pipeline::ModelManager::get_primary_provider(det_opts.force_cpu) == "CPUExecutionProvider");
 
         auto find_yolo_model = [&](bool prefer_int8) -> std::optional<fs::path> {
-            const std::array<const char*, 2> order = prefer_int8
-                ? std::array<const char*, 2>{"vellum-det-yolo11m-seg-1024-int8.onnx", "vellum-det-yolo11m-seg-1024-fp16.onnx"}
-                : std::array<const char*, 2>{"vellum-det-yolo11m-seg-1024-fp16.onnx", "vellum-det-yolo11m-seg-1024-int8.onnx"};
+            const std::array<const char*, 4> order = prefer_int8
+                ? std::array<const char*, 4>{
+                      "vellum-det-yolo11m-seg-1024-int8/vellum-det-yolo11m-seg-1024-int8.onnx",
+                      "vellum-det-yolo11m-seg-1024-fp16/vellum-det-yolo11m-seg-1024-fp16.onnx",
+                      "vellum-det-yolo11m-seg-1024-int8.onnx",
+                      "vellum-det-yolo11m-seg-1024-fp16.onnx"}
+                : std::array<const char*, 4>{
+                      "vellum-det-yolo11m-seg-1024-fp16/vellum-det-yolo11m-seg-1024-fp16.onnx",
+                      "vellum-det-yolo11m-seg-1024-int8/vellum-det-yolo11m-seg-1024-int8.onnx",
+                      "vellum-det-yolo11m-seg-1024-fp16.onnx",
+                      "vellum-det-yolo11m-seg-1024-int8.onnx"};
             std::vector<fs::path> roots{ctx.model_manager->models_dir()};
             if (ctx.model_manager->fallback_models_dir().has_value()) {
                 roots.push_back(*ctx.model_manager->fallback_models_dir());
@@ -2754,18 +2899,24 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             return;
         }
 
+        const std::string rgb_cache_key = AppContext::make_rgb_cache_key(
+            upload.filename, upload.content.data(), upload.content.size());
         int orig_w = 0;
         int orig_h = 0;
         std::vector<uint8_t> rgb_image;
-        try {
-            rgb_image = pipeline::LamaInpainter::decode_rgb_from_bytes(
-                reinterpret_cast<const uint8_t*>(upload.content.data()),
-                upload.content.size(),
-                orig_w,
-                orig_h);
-        } catch (const std::invalid_argument& ex) {
-            send_json(res, {{"detail", ex.what()}}, 400);
-            return;
+        if (!ctx.get_cached_rgb(rgb_cache_key, rgb_image, orig_w, orig_h) ||
+            rgb_image.empty() || orig_w <= 0 || orig_h <= 0) {
+            try {
+                rgb_image = pipeline::LamaInpainter::decode_rgb_from_bytes(
+                    reinterpret_cast<const uint8_t*>(upload.content.data()),
+                    upload.content.size(),
+                    orig_w,
+                    orig_h);
+                ctx.put_cached_rgb(rgb_cache_key, rgb_image.data(), orig_w, orig_h);
+            } catch (const std::invalid_argument& ex) {
+                send_json(res, {{"detail", ex.what()}}, 400);
+                return;
+            }
         }
 
         vellum::detector::PageDetectionResult v2_det_result;
@@ -3248,6 +3399,128 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
     };
     server.Post("/api/process-page", handle_process_page);
     server.Post("/api/pipeline/process-page", handle_process_page);
+
+    // -------------------------------------------------------------------------
+    // Stage 5: Native ONNX Upscaler (`POST /api/stage/upscale`)
+    // -------------------------------------------------------------------------
+    server.Post("/api/stage/upscale", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        const json body = json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object()) {
+            send_json(res, {{"detail", "Invalid JSON object in /api/stage/upscale request body."}}, 400);
+            return;
+        }
+        const std::string image_id = body.value("image_id", std::string(""));
+        if (util::trim_ascii(image_id).empty()) {
+            send_json(res, {{"detail", "Missing required 'image_id' in /api/stage/upscale."}}, 400);
+            return;
+        }
+
+        const std::string norm_id = AppContext::normalize_pending_image_id(image_id);
+        if (body.value("force_skip", false)) {
+            send_json(res, {
+                {"ok", true},
+                {"image_id", norm_id},
+                {"url", "/api/cache/images/" + norm_id + ".png"},
+                {"skipped", true},
+                {"routed_slot", "skipped"},
+                {"model_used", "skipped"},
+                {"active_provider", "CPUExecutionProvider"},
+                {"elapsed_ms", 0.0},
+            });
+            return;
+        }
+
+        // Wait on AsyncPngWriter if this image_id is still being flushed to disk
+        ctx.wait_for_pending_image(image_id);
+
+        std::vector<uint8_t> src_rgb;
+        int src_w = 0, src_h = 0;
+        if (!ctx.get_cached_rgb("cache:" + norm_id, src_rgb, src_w, src_h)) {
+            try {
+                const fs::path img_path = resolve_cached_image_path(image_id);
+                const auto bytes = util::read_file_bytes(img_path);
+                if (!bytes.has_value() || bytes->empty()) {
+                    send_json(res, {{"detail", "Cached image not found for image_id: " + image_id}}, 404);
+                    return;
+                }
+                int ch = 0;
+                std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> px(
+                    stbi_load_from_memory(bytes->data(), static_cast<int>(bytes->size()), &src_w, &src_h, &ch, 3),
+                    &stbi_image_free);
+                if (px && src_w > 0 && src_h > 0) {
+                    src_rgb.assign(px.get(), px.get() + static_cast<size_t>(src_w) * static_cast<size_t>(src_h) * 3ULL);
+                } else if (!util::decode_image_wic(bytes->data(), bytes->size(), 3, src_rgb, src_w, src_h) ||
+                           src_rgb.empty()) {
+                    send_json(res, {{"detail", "Failed to decode cached image for upscale."}}, 400);
+                    return;
+                }
+            } catch (const std::exception& ex) {
+                send_json(res, {{"detail", ex.what()}}, 404);
+                return;
+            }
+        }
+
+        const json settings = ctx.settings_manager.load();
+        pipeline::UpscaleOptions opts;
+        opts.preset = body.value("preset", settings.value("upscale_preset", std::string("commercial")));
+        opts.model_routing = body.value("model_routing", settings.value("upscale_model_routing", std::string("auto")));
+        opts.bw_model = body.value("bw_model", settings.value("upscale_bw_model", std::string("upscale-bw-2x")));
+        opts.color_model = body.value("color_model", settings.value("upscale_color_model", std::string("upscale-color-2x")));
+        opts.smart_skip = body.value("smart_skip", settings.value("upscale_smart_skip", true));
+        opts.zero_chroma = body.value("zero_chroma", settings.value("upscale_zero_chroma", true));
+        opts.tile_size = body.value("tile_size", settings.value("upscale_tile_size", 256));
+        opts.auto_levels = body.value("auto_levels", settings.value("upscale_auto_levels", false));
+        opts.demoire = body.value("demoire", settings.value("upscale_demoire", false));
+        opts.auto_crop = body.value("auto_crop", settings.value("upscale_auto_crop", false));
+        const std::string exec_mode = settings.value("execution_mode", std::string("hybrid"));
+        opts.force_cpu = (exec_mode == "cpu_only" || exec_mode == "cpu");
+
+        ctx.cancel_pending_unload();
+        pipeline::UpscaleResult ures;
+        {
+            std::lock_guard<std::mutex> lock(ctx.inference_mutex);
+            // Auto-unload detect/ocr/inpaint sessions before upscale starts when free VRAM < 1800 MB
+            if (pipeline::query_free_vram_mb() < 1800ULL) {
+                if (ctx.detector) ctx.detector->unload();
+                if (ctx.detector_v2) ctx.detector_v2->unload();
+                if (ctx.ocr_engine) ctx.ocr_engine->unload();
+                if (ctx.inpainter) ctx.inpainter->unload();
+                pipeline::ModelManager::trim_process_heap();
+            }
+            if (!ctx.upscaler) {
+                ctx.upscaler = std::make_unique<pipeline::ImageUpscaler>(*ctx.model_manager);
+            }
+            ures = ctx.upscaler->upscale_rgb(src_rgb.data(), src_w, src_h, opts);
+        }
+
+        std::string out_id = norm_id;
+        std::string out_url = "/api/cache/images/" + norm_id + ".png";
+        if (!ures.skipped && !ures.rgb.empty()) {
+            auto [new_id, new_url] = ctx.enqueue_async_png_to_cache(
+                std::move(ures.rgb), ures.width, ures.height, get_image_cache_dir());
+            out_id = std::move(new_id);
+            out_url = std::move(new_url);
+        }
+
+        send_json(res, {
+            {"ok", true},
+            {"image_id", out_id},
+            {"url", out_url},
+            {"width", ures.width},
+            {"height", ures.height},
+            {"orig_width", ures.orig_width},
+            {"orig_height", ures.orig_height},
+            {"scale_factor", ures.model_scale_factor},
+            {"tiles_processed", ures.tiles_processed},
+            {"routed_slot", ures.routed_slot},
+            {"provider", ures.active_provider},
+            {"active_provider", ures.active_provider},
+            {"model_used", ures.model_used},
+            {"is_bw", ures.is_bw},
+            {"skipped", ures.skipped},
+            {"elapsed_ms", std::round(ures.elapsed_ms * 10.0) / 10.0},
+        });
+    });
 
 }
 

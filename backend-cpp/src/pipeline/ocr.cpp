@@ -47,14 +47,16 @@ using util::StbiPtr;
 using util::resize_rgb_bilinear;
 
 int ocr_cpu_worker_count() noexcept {
-    const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-    return std::clamp(hw / 2, 2, 4);
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int budget = static_cast<int>(std::max(1u, hw > 2 ? hw - 2 : 1u));
+    return std::clamp(budget / 2, 1, 4);
 }
 
 int ocr_cpu_intra_threads_per_worker() noexcept {
-    const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int budget = static_cast<int>(std::max(1u, hw > 2 ? hw - 2 : 1u));
     const int workers = ocr_cpu_worker_count();
-    return std::max(1, hw / workers);
+    return std::max(1, budget / workers);
 }
 
 struct ScopeOcrUnload {
@@ -1653,9 +1655,115 @@ std::vector<std::string> OcrEngine::run_manga_ocr_batch(
         static std::atomic<uint64_t> s_ocr_batch_runs{0};
         const bool shrink_batch = should_shrink_arena_now(s_ocr_batch_runs, 5);
         const bool is_cuda_enc = (manga_enc_session_->active_provider == "CUDAExecutionProvider");
+        const bool is_cuda_dec = (manga_dec_session_->active_provider == "CUDAExecutionProvider");
         Ort::RunOptions enc_ro = shrink_batch
             ? make_shrink_run_options(true, is_cuda_enc)
             : Ort::RunOptions{nullptr};
+
+        // Zero-Copy GPU `encoder_hidden_states` via Ort::IoBinding on CUDAExecutionProvider:
+        // keeps encoder output resident on CUDA GPU across all autoregressive decoder steps.
+        bool iobinding_done = false;
+        if (is_cuda_enc && is_cuda_dec) {
+            try {
+                Ort::MemoryInfo cuda_mem("Cuda", OrtArenaAllocator, 0, OrtMemTypeDefault);
+                Ort::IoBinding enc_binding(*manga_enc_session_->session);
+                enc_binding.BindInput(enc_in_names[0], enc_input);
+                enc_binding.BindOutput(enc_out_names[0], cuda_mem);
+                manga_enc_session_->session->Run(enc_ro, enc_binding);
+                auto enc_gpu_outputs = enc_binding.GetOutputValues();
+                if (!enc_gpu_outputs.empty()) {
+                    const auto enc_shape = enc_gpu_outputs[0].GetTensorTypeAndShapeInfo().GetShape();
+                    if (enc_shape.size() == 3 && static_cast<size_t>(enc_shape[0]) == batch_n &&
+                        enc_shape[1] > 0 && enc_shape[2] > 0) {
+                        std::vector<std::vector<int64_t>> token_seqs(batch_n);
+                        std::vector<uint8_t> finished(batch_n, 0);
+                        std::vector<float> ent_sums(batch_n, 0.0f);
+                        std::vector<int> ent_counts(batch_n, 0);
+                        size_t remaining = batch_n;
+                        for (size_t b = 0; b < batch_n; ++b) {
+                            token_seqs[b].reserve(64);
+                            token_seqs[b].push_back(kBosTokenId);
+                        }
+
+                        std::vector<int64_t> ids_buf;
+                        Ort::IoBinding dec_binding(*manga_dec_session_->session);
+                        dec_binding.BindInput(dec_in_names[1], enc_gpu_outputs[0]);
+                        dec_binding.BindOutput(dec_out_names[0], mem_info);
+
+                        for (size_t step = 0; step < kMaxTokens && remaining > 0; ++step) {
+                            const size_t cur_seq = step + 1ULL;
+                            ids_buf.resize(batch_n * cur_seq);
+                            for (size_t b = 0; b < batch_n; ++b) {
+                                int64_t* dst_row = ids_buf.data() + b * cur_seq;
+                                const size_t copy_n = std::min(cur_seq, token_seqs[b].size());
+                                std::memcpy(dst_row, token_seqs[b].data(), copy_n * sizeof(int64_t));
+                                for (size_t k = copy_n; k < cur_seq; ++k) {
+                                    dst_row[k] = kPadTokenId;
+                                }
+                            }
+                            const std::array<int64_t, 2> ids_shape = {
+                                static_cast<int64_t>(batch_n), static_cast<int64_t>(cur_seq)
+                            };
+                            Ort::Value ids_tensor = Ort::Value::CreateTensor<int64_t>(
+                                mem_info, ids_buf.data(), ids_buf.size(), ids_shape.data(), ids_shape.size());
+                            dec_binding.BindInput(dec_in_names[0], ids_tensor);
+                            manga_dec_session_->session->Run(Ort::RunOptions{nullptr}, dec_binding);
+                            auto dec_outputs = dec_binding.GetOutputValues();
+                            if (dec_outputs.empty()) break;
+
+                            const auto logits_shape = dec_outputs[0].GetTensorTypeAndShapeInfo().GetShape();
+                            if (logits_shape.size() != 3 || static_cast<size_t>(logits_shape[0]) != batch_n ||
+                                logits_shape[1] <= 0 || logits_shape[2] <= 0) {
+                                break;
+                            }
+                            const size_t out_seq = static_cast<size_t>(logits_shape[1]);
+                            const size_t vocab_sz = static_cast<size_t>(logits_shape[2]);
+                            const float* logits_data = dec_outputs[0].GetTensorData<float>();
+
+                            for (size_t b = 0; b < batch_n; ++b) {
+                                if (finished[b]) continue;
+                                const float* last_logits = logits_data + (b * out_seq + (out_seq - 1ULL)) * vocab_sz;
+                                int64_t best_id = kEosTokenId;
+                                float best_val = -std::numeric_limits<float>::infinity();
+                                for (size_t v = 0; v < vocab_sz; ++v) {
+                                    if (last_logits[v] > best_val) {
+                                        best_val = last_logits[v];
+                                        best_id = static_cast<int64_t>(v);
+                                    }
+                                }
+                                if (best_id == kEosTokenId || best_id == kPadTokenId) {
+                                    finished[b] = 1;
+                                    --remaining;
+                                } else {
+                                    if (out_entropies) {
+                                        ent_sums[b] += math_nlp::computeLogitEntropyBits(last_logits, vocab_sz);
+                                        ent_counts[b] += 1;
+                                    }
+                                    token_seqs[b].push_back(best_id);
+                                }
+                            }
+                        }
+
+                        for (size_t b = 0; b < batch_n; ++b) {
+                            results[start + b] = decode_manga_ocr_tokens(token_seqs[b]);
+                            if (out_entropies && ent_counts[b] > 0) {
+                                (*out_entropies)[start + b] = ent_sums[b] / static_cast<float>(ent_counts[b]);
+                            }
+                        }
+                        iobinding_done = true;
+                    }
+                }
+            } catch (const Ort::Exception&) {
+                iobinding_done = false;
+            }
+        }
+        if (iobinding_done) {
+            if (query_system_ram_stats().ram_load_pct >= kRamPressureGuardPct) {
+                trim_process_working_set_throttled(15);
+            }
+            continue;
+        }
+
         auto enc_outputs = manga_enc_session_->session->Run(
             enc_ro, enc_in_names, &enc_input, 1, enc_out_names, 1);
         if (query_system_ram_stats().ram_load_pct >= kRamPressureGuardPct) {
@@ -3802,7 +3910,17 @@ OcrStageResult OcrEngine::recognize_rgb(
             }
 
             std::vector<float> batch_entropies;
-            const auto batch_texts = run_manga_ocr_batch(batch_crops, /*max_batch=*/8, &batch_entropies);
+            const bool is_dml_manga =
+                (manga_enc_session_.has_value() &&
+                 manga_enc_session_->active_provider == "DmlExecutionProvider");
+            const size_t cuda_max_batch = is_dml_manga
+                ? 4
+                : ((manga_enc_session_.has_value() &&
+                    manga_enc_session_->active_provider == "CUDAExecutionProvider" &&
+                    !is_vram_tight(1800))
+                       ? 12
+                       : 8);
+            const auto batch_texts = run_manga_ocr_batch(batch_crops, cuda_max_batch, &batch_entropies);
             std::vector<float> owner_ent_sum(bubbles.size(), 0.0f);
             std::vector<int> owner_ent_cnt(bubbles.size(), 0);
             for (size_t k = 0; k < batch_texts.size(); ++k) {
@@ -3835,7 +3953,14 @@ OcrStageResult OcrEngine::recognize_rgb(
             }
             if (!fallback_crops.empty()) {
                 std::vector<float> fb_entropies;
-                const auto fb_texts = run_manga_ocr_batch(fallback_crops, /*max_batch=*/8, &fb_entropies);
+                const size_t fb_max_batch = is_dml_manga
+                    ? 4
+                    : ((manga_enc_session_.has_value() &&
+                        manga_enc_session_->active_provider == "CUDAExecutionProvider" &&
+                        !is_vram_tight(1800))
+                           ? 12
+                           : 8);
+                const auto fb_texts = run_manga_ocr_batch(fallback_crops, fb_max_batch, &fb_entropies);
                 for (size_t k = 0; k < fb_texts.size(); ++k) {
                     recognized_texts[fallback_owners[k]] = util::trim_ascii(fb_texts[k]);
                     if (k < fb_entropies.size()) {
@@ -3877,7 +4002,8 @@ OcrStageResult OcrEngine::recognize_rgb(
             constexpr int kImgSize = 224;
             constexpr size_t kPlane = static_cast<size_t>(kImgSize) * static_cast<size_t>(kImgSize);
             constexpr size_t kImgStride = 3ULL * kPlane;
-            constexpr size_t kMaxBatch = 8;
+            const size_t kMaxBatch =
+                (baberu_vis_session_->active_provider == "DmlExecutionProvider") ? 4 : 8;
             Ort::MemoryInfo mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
             const char* vis_in_names[] = {"pixel_values"};
             const char* vis_out_names[] = {"vision_embeds"};
@@ -4140,6 +4266,103 @@ OcrStageResult OcrEngine::recognize_rgb(
     }
 
     return result;
+}
+
+std::vector<OcrStageResult> OcrEngine::recognize_pages_batch(
+    const std::vector<MultiPageOcrInput>& pages,
+    const OcrOptions& options) {
+    std::vector<OcrStageResult> results(pages.size());
+    if (pages.empty()) return results;
+
+    const std::string lang = util::to_lower_ascii(util::trim_ascii(options.source_lang));
+    const std::string requested_model = normalize_ocr_model(options.ocr_model);
+    const std::string effective_model = resolve_effective_ocr_model(requested_model, lang);
+
+    // Fast path for `manga-ocr`: flatten all blocks across all pages into one contiguous
+    // GPU mini-batch so 2-4 bubble pages saturate CUDA batch size (B = 8..12).
+    if (effective_model == "manga-ocr" && pages.size() >= 2) {
+        ensure_manga_ocr_loaded(options.force_cpu);
+        if (manga_supports_dynamic_batch()) {
+            struct FlatSlot {
+                size_t page_idx = 0;
+                size_t block_idx = 0;
+            };
+            std::vector<FlatSlot> slots;
+            std::vector<RgbImage> all_crops;
+            for (size_t pi = 0; pi < pages.size(); ++pi) {
+                const auto& p = pages[pi];
+                results[pi].source_lang = lang;
+                results[pi].engine = "manga-ocr";
+                results[pi].ocr_model = "manga-ocr";
+                results[pi].requested_model = requested_model;
+                results[pi].execution_provider = manga_enc_session_->active_provider;
+                results[pi].blocks.resize(p.bubbles.size());
+                if (!p.rgb_data || p.width <= 0 || p.height <= 0) continue;
+
+                for (size_t bi = 0; bi < p.bubbles.size(); ++bi) {
+                    const auto& b = p.bubbles[bi];
+                    auto& out = results[pi].blocks[bi];
+                    out.id = b.id;
+                    out.order = b.order;
+                    out.bbox = b.bbox;
+                    out.polygon = b.polygon;
+                    out.confidence = b.confidence;
+                    out.text_direction = b.text_direction;
+
+                    RgbImage crop = crop_bbox_clean(p.rgb_data, p.width, p.height, b.bbox, /*erase_border_ink=*/false);
+                    if (crop.width <= 0 || crop.height <= 0 || crop.data.empty()) continue;
+                    const int pad = std::max(4, std::min(crop.width, crop.height) / 14);
+                    all_crops.push_back(pad_rgb_white(crop, pad, pad, pad, pad));
+                    slots.push_back(FlatSlot{pi, bi});
+                }
+            }
+
+            if (!all_crops.empty()) {
+                const size_t cuda_max_batch =
+                    (manga_enc_session_->active_provider == "CUDAExecutionProvider" && !is_vram_tight(1800))
+                        ? 12
+                        : 8;
+                std::vector<float> entropies;
+                const auto texts = run_manga_ocr_batch(all_crops, cuda_max_batch, &entropies);
+                for (size_t i = 0; i < slots.size() && i < texts.size(); ++i) {
+                    const auto& sl = slots[i];
+                    auto& out = results[sl.page_idx].blocks[sl.block_idx];
+                    std::string clean = util::trim_ascii(texts[i]);
+                    out.original_text = clean;
+                    out.source_text = std::move(clean);
+                    out.ocr_entropy = (i < entropies.size()) ? entropies[i] : 0.0f;
+                    out.low_ocr_confidence =
+                        (out.source_text.size() > 4 && out.ocr_entropy > 1.75f);
+                    if (out.low_ocr_confidence) {
+                        results[sl.page_idx].low_confidence_ocr_ids.push_back(out.id);
+                    }
+                }
+            }
+
+            if (options.auto_unload) {
+                unload();
+            }
+            return results;
+        }
+    }
+
+    // Fallback for single page or other OCR engines: keep session warm across pages, unload once at end.
+    OcrOptions sub_opts = options;
+    sub_opts.auto_unload = false;
+    for (size_t pi = 0; pi < pages.size(); ++pi) {
+        const auto& p = pages[pi];
+        if (!p.rgb_data || p.width <= 0 || p.height <= 0) {
+            results[pi].source_lang = lang;
+            results[pi].ocr_model = effective_model;
+            results[pi].requested_model = requested_model;
+            continue;
+        }
+        results[pi] = recognize_rgb(p.rgb_data, p.width, p.height, p.bubbles, sub_opts);
+    }
+    if (options.auto_unload) {
+        unload();
+    }
+    return results;
 }
 
 }  // namespace mangaflow::pipeline

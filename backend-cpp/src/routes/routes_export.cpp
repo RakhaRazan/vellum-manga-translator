@@ -1,9 +1,12 @@
 #include "routes_export.hpp"
 #include "../psd_writer.hpp"
+#include "../util/image_ops.hpp"
 #include "../utils.hpp"
 
 #include <miniz.h>
+#include <shellapi.h>
 #include <stb_image.h>
+#include <stb_image_write.h>
 
 #include <algorithm>
 #include <cmath>
@@ -19,6 +22,21 @@
 #include <vector>
 
 namespace mangaflow::routes {
+
+namespace {
+std::mutex g_upscale_mvb_mutex;
+std::unordered_map<std::string, MvbStats> g_upscale_mvb_stats;
+
+struct ExportSessionMvb {
+    std::unique_ptr<VolumeBudgetController> controller;
+    std::string format = "cbz";
+    ExportImageFormat image_format = ExportImageFormat::Original;
+    int jpeg_quality = 95;
+    size_t page_seq = 0;
+};
+std::mutex g_session_mvb_mutex;
+std::unordered_map<std::string, ExportSessionMvb> g_session_mvb;
+}  // namespace
 
 void register_export_routes(httplib::Server& server, AppContext& ctx) {
     server.Post("/api/export/cbz", [](const httplib::Request& req, httplib::Response& res) {
@@ -65,26 +83,22 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
         try {
             auto decode_rgba = [](const std::vector<uint8_t>& raw, int& w, int& h, const std::string& label) -> std::vector<uint8_t> {
                 int ch = 0;
-                unsigned char* px = stbi_load_from_memory(
-                    raw.data(), static_cast<int>(raw.size()), &w, &h, &ch, 4);
+                util::StbiPtr px(stbi_load_from_memory(
+                    raw.data(), static_cast<int>(raw.size()), &w, &h, &ch, 4));
                 if (!px || w <= 0 || h <= 0) {
                     throw ComicExportError("Failed to decode image for PSD (" + label + ").");
                 }
-                std::vector<uint8_t> out(px, px + static_cast<size_t>(w) * static_cast<size_t>(h) * 4U);
-                stbi_image_free(px);
-                return out;
+                return std::vector<uint8_t>(px.get(), px.get() + static_cast<size_t>(w) * static_cast<size_t>(h) * 4U);
             };
 
             auto decode_gray = [](const std::vector<uint8_t>& raw, int& w, int& h) -> std::vector<uint8_t> {
                 int ch = 0;
-                unsigned char* px = stbi_load_from_memory(
-                    raw.data(), static_cast<int>(raw.size()), &w, &h, &ch, 1);
+                util::StbiPtr px(stbi_load_from_memory(
+                    raw.data(), static_cast<int>(raw.size()), &w, &h, &ch, 1));
                 if (!px || w <= 0 || h <= 0) {
                     return {};
                 }
-                std::vector<uint8_t> out(px, px + static_cast<size_t>(w) * static_cast<size_t>(h));
-                stbi_image_free(px);
-                return out;
+                return std::vector<uint8_t>(px.get(), px.get() + static_cast<size_t>(w) * static_cast<size_t>(h));
             };
 
             auto pick_str = [](const json& obj, std::initializer_list<const char*> keys) -> std::string {
@@ -537,9 +551,32 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
             }
 
             const std::string sid = st.id;
+            const std::string st_format = st.format;
+            const ExportImageFormat st_img_fmt = st.image_format;
+            const int st_jpg_q = st.jpeg_quality;
             {
                 std::lock_guard<std::mutex> lock(ctx.export_sessions_mutex);
                 ctx.export_sessions[sid] = std::move(st);
+            }
+
+            // Initialize per-session MVB v2 controller when total_pages & target_volume_mb are provided
+            const json settings_mvb = ctx.settings_manager.load();
+            int target_volume_mb = std::clamp(settings_mvb.value("upscale_target_volume_mb", 0), 0, 100000);
+            if (body.contains("target_volume_mb") && body["target_volume_mb"].is_number()) {
+                target_volume_mb = std::clamp(body["target_volume_mb"].get<int>(), 0, 100000);
+            }
+            const int total_pages = (body.contains("total_pages") && body["total_pages"].is_number())
+                ? std::max(0, body["total_pages"].get<int>())
+                : 0;
+            if (target_volume_mb > 0 && total_pages > 0) {
+                std::lock_guard<std::mutex> mlk(g_session_mvb_mutex);
+                ExportSessionMvb sm;
+                sm.controller = std::make_unique<VolumeBudgetController>(
+                    target_volume_mb, static_cast<size_t>(total_pages), /*has_rendered_text=*/true);
+                sm.format = st_format;
+                sm.image_format = st_img_fmt;
+                sm.jpeg_quality = st_jpg_q;
+                g_session_mvb[sid] = std::move(sm);
             }
 
             send_json(res, {
@@ -610,15 +647,53 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
             std::snprintf(fname_buf, sizeof(fname_buf), "p_%06d.img", assigned_index);
             const fs::path page_path = session_dir / util::utf8_to_wide(fname_buf);
 
+            std::vector<uint8_t> mvb_encoded;
+            const uint8_t* write_ptr = reinterpret_cast<const uint8_t*>(upload.content.data());
+            size_t write_len = upload.content.size();
+            {
+                std::lock_guard<std::mutex> mlk(g_session_mvb_mutex);
+                auto mit = g_session_mvb.find(sid);
+                if (mit != g_session_mvb.end() && mit->second.controller && mit->second.controller->enabled()) {
+                    auto& sm = mit->second;
+                    const uint64_t budget = sm.controller->next_page_budget(sm.page_seq);
+                    if (write_len <= budget) {
+                        sm.controller->record_passthrough(write_len);
+                    } else {
+                        int w = 0, h = 0, ch = 0;
+                        std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> dec(
+                            stbi_load_from_memory(write_ptr, static_cast<int>(write_len), &w, &h, &ch, 3),
+                            &stbi_image_free);
+                        if (dec && w > 0 && h > 0) {
+                            const bool is_bw = (ch <= 2) ||
+                                pipeline::ImageUpscaler::classify_page_color(dec.get(), w, h).is_bw;
+                            const bool want_jpg = (sm.format == "pdf") ||
+                                (sm.image_format == ExportImageFormat::Jpg) ||
+                                (write_len >= 2 && write_ptr[0] == 0xFF && write_ptr[1] == 0xD8);
+                            mvb_encoded = sm.controller->encode_page(
+                                dec.get(), w, h, is_bw, true,
+                                want_jpg ? "jpeg" : "png", sm.jpeg_quality, sm.page_seq);
+                            if (!mvb_encoded.empty()) {
+                                write_ptr = mvb_encoded.data();
+                                write_len = mvb_encoded.size();
+                            }
+                        } else {
+                            sm.controller->record_passthrough(write_len);
+                        }
+                    }
+                    ++sm.page_seq;
+                }
+            }
+
             std::string write_err;
             if (!util::atomic_write_bytes(
                     page_path,
-                    reinterpret_cast<const uint8_t*>(upload.content.data()),
-                    upload.content.size(),
+                    write_ptr,
+                    write_len,
                     &write_err)) {
                 send_json(res, {{"detail", "Failed to write export page to disk: " + write_err}}, 500);
                 return;
             }
+            std::vector<uint8_t>().swap(mvb_encoded);
 
             size_t count_now = 0;
             {
@@ -679,14 +754,38 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
                     ? "application/pdf"
                     : "application/vnd.comicbook+zip";
 
+                std::unique_ptr<VolumeBudgetController> session_mvb_ctrl;
+                {
+                    std::lock_guard<std::mutex> mlk(g_session_mvb_mutex);
+                    auto mit = g_session_mvb.find(sid);
+                    if (mit != g_session_mvb.end()) {
+                        session_mvb_ctrl = std::move(mit->second.controller);
+                        g_session_mvb.erase(mit);
+                    }
+                }
+
+                const json settings_mvb = ctx.settings_manager.load();
+                int target_volume_mb = session_mvb_ctrl
+                    ? 0
+                    : std::clamp(settings_mvb.value("upscale_target_volume_mb", 0), 0, 100000);
+                if (!session_mvb_ctrl && !util::trim_ascii(req.body).empty()) {
+                    const json pre_body = json::parse(req.body, nullptr, false);
+                    if (pre_body.is_object() && pre_body.contains("target_volume_mb") && pre_body["target_volume_mb"].is_number()) {
+                        target_volume_mb = std::clamp(pre_body["target_volume_mb"].get<int>(), 0, 100000);
+                    }
+                }
+                MvbStats mvb_stats;
                 if (st.format == "pdf") {
-                    build_pdf_to_file(ordered_pages, out_file);
+                    build_pdf_to_file(ordered_pages, out_file, true, target_volume_mb, &mvb_stats);
                 } else {
-                    build_cbz_to_file(ordered_pages, out_file, st.image_format, st.jpeg_quality);
+                    build_cbz_to_file(ordered_pages, out_file, st.image_format, st.jpeg_quality, true, target_volume_mb, &mvb_stats);
                 }
 
                 std::error_code sz_ec;
                 const uint64_t file_size = fs::file_size(out_file, sz_ec);
+                if (session_mvb_ctrl) {
+                    mvb_stats = session_mvb_ctrl->finalize_stats(sz_ec ? 0ULL : file_size);
+                }
                 if (sz_ec || file_size == 0) {
                     cleanup_dir();
                     send_json(res, {{"detail", "Finalized export file is missing or empty."}}, 500);
@@ -768,6 +867,7 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
                         {"filename", util::path_to_utf8(dest_path.filename())},
                         {"size_bytes", file_size},
                         {"page_count", ordered_pages.size()},
+                        {"mvb_stats", mvb_stats.to_json()},
                     });
                     return;
                 }
@@ -791,6 +891,7 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
                         {"filename", download_name},
                         {"size_bytes", file_size},
                         {"page_count", ordered_pages.size()},
+                        {"mvb_stats", mvb_stats.to_json()},
                     });
                     return;
                 }
@@ -917,6 +1018,10 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
                     dir = it->second.session_dir;
                     ctx.export_sessions.erase(it);
                 }
+            }
+            {
+                std::lock_guard<std::mutex> mlk(g_session_mvb_mutex);
+                g_session_mvb.erase(sid);
             }
             if (!dir.empty()) {
                 std::error_code ec;
@@ -1115,6 +1220,778 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
             {"imported_settings", imported_settings},
             {"imported_profiles", imported_profiles},
             {"imported_fonts", imported_fonts},
+        });
+    });
+
+    // -------------------------------------------------------------------------
+    // v3.2.0 Upscaler Source Inspector & Zero-Cache Streaming Archive Upscaler
+    // -------------------------------------------------------------------------
+    server.Post("/api/upscale/inspect-source", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        const json body = json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object()) {
+            send_json(res, {{"detail", "Invalid JSON object in /api/upscale/inspect-source."}}, 400);
+            return;
+        }
+        const std::string raw_path = util::trim_ascii(body.value("path", std::string("")));
+        if (raw_path.empty()) {
+            send_json(res, {{"detail", "Missing 'path' in /api/upscale/inspect-source."}}, 400);
+            return;
+        }
+        const json settings = ctx.settings_manager.load();
+        const std::string preset = body.value("preset", settings.value("upscale_preset", std::string("commercial")));
+        const bool smart_skip = body.value("smart_skip", settings.value("upscale_smart_skip", true));
+
+        const fs::path src_path(util::utf8_to_wide(raw_path));
+        std::error_code ec;
+        std::vector<int> widths;
+        std::vector<int> heights;
+        bool would_skip_all = true;
+
+        auto inspect_header_bytes = [&](const uint8_t* data, size_t len) {
+            int w = 0, h = 0, ch = 0;
+            if (stbi_info_from_memory(data, static_cast<int>(len), &w, &h, &ch) && w > 0 && h > 0) {
+                widths.push_back(w);
+                heights.push_back(h);
+                const auto g = pipeline::ImageUpscaler::compute_upscale_target(w, h, preset, smart_skip);
+                if (!g.skipped) would_skip_all = false;
+            }
+        };
+
+        if (fs::is_directory(src_path, ec) && !ec) {
+            std::vector<fs::path> files;
+            for (const auto& entry : fs::directory_iterator(src_path, ec)) {
+                if (ec) break;
+                std::error_code f_ec;
+                if (!entry.is_regular_file(f_ec) || f_ec) continue;
+                const std::string ext = util::to_lower_ascii(util::path_to_utf8(entry.path().extension()));
+                if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp") {
+                    files.push_back(entry.path());
+                }
+            }
+            for (const auto& f : files) {
+                FILE* fp = _wfopen(f.c_str(), L"rb");
+                if (!fp) continue;
+                int w = 0, h = 0, ch = 0;
+                if (stbi_info_from_file(fp, &w, &h, &ch) && w > 0 && h > 0) {
+                    widths.push_back(w);
+                    heights.push_back(h);
+                    const auto g = pipeline::ImageUpscaler::compute_upscale_target(w, h, preset, smart_skip);
+                    if (!g.skipped) would_skip_all = false;
+                }
+                fclose(fp);
+            }
+        } else if (fs::is_regular_file(src_path, ec) && !ec) {
+            FILE* fp = _wfopen(src_path.c_str(), L"rb");
+            if (!fp) {
+                send_json(res, {{"detail", "Failed to open archive file: " + raw_path}}, 400);
+                return;
+            }
+            mz_zip_archive zip{};
+            if (!mz_zip_reader_init_cfile(&zip, fp, 0, 0)) {
+                fclose(fp);
+                send_json(res, {{"detail", "Invalid ZIP/CBZ archive: " + raw_path}}, 400);
+                return;
+            }
+            const mz_uint num = mz_zip_reader_get_num_files(&zip);
+            for (mz_uint i = 0; i < num; ++i) {
+                mz_zip_archive_file_stat st{};
+                if (!mz_zip_reader_file_stat(&zip, i, &st) || st.m_is_directory) continue;
+                const std::string name(st.m_filename);
+                const std::string ext = util::to_lower_ascii(util::path_to_utf8(fs::path(util::utf8_to_wide(name)).extension()));
+                if (ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".webp" && ext != ".bmp") continue;
+                size_t sz = 0;
+                void* ptr = mz_zip_reader_extract_to_heap(&zip, i, &sz, 0);
+                if (ptr) {
+                    inspect_header_bytes(static_cast<const uint8_t*>(ptr), sz);
+                    mz_free(ptr);
+                }
+            }
+            mz_zip_reader_end(&zip);
+            fclose(fp);
+        } else {
+            send_json(res, {{"detail", "Source path does not exist: " + raw_path}}, 404);
+            return;
+        }
+
+        if (widths.empty()) {
+            send_json(res, {
+                {"ok", true},
+                {"page_count", 0},
+                {"median_width", 0},
+                {"median_height", 0},
+                {"target_width", 0},
+                {"target_height", 0},
+                {"would_skip_all", true},
+            });
+            return;
+        }
+
+        std::sort(widths.begin(), widths.end());
+        std::sort(heights.begin(), heights.end());
+        const int med_w = widths[widths.size() / 2];
+        const int med_h = heights[heights.size() / 2];
+        const auto tgt = pipeline::ImageUpscaler::compute_upscale_target(med_w, med_h, preset, false);
+        send_json(res, {
+            {"ok", true},
+            {"page_count", widths.size()},
+            {"median_width", med_w},
+            {"median_height", med_h},
+            {"target_width", tgt.target_width},
+            {"target_height", tgt.target_height},
+            {"would_skip_all", would_skip_all},
+        });
+    });
+
+    server.Post("/api/upscale/archive-stream", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        const json body = json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object()) {
+            send_json(res, {{"detail", "Invalid JSON object in /api/upscale/archive-stream."}}, 400);
+            return;
+        }
+        const std::string input_path_str = util::trim_ascii(body.value("input_path", body.value("path", std::string(""))));
+        const std::string output_path_str = util::trim_ascii(body.value("output_path", std::string("")));
+        if (input_path_str.empty() || output_path_str.empty()) {
+            send_json(res, {{"detail", "Both 'input_path' and 'output_path' are required."}}, 400);
+            return;
+        }
+
+        const json settings = ctx.settings_manager.load();
+        pipeline::UpscaleOptions opts;
+        opts.preset = body.value("preset", settings.value("upscale_preset", std::string("commercial")));
+        opts.model_routing = body.value("model_routing", settings.value("upscale_model_routing", std::string("auto")));
+        opts.bw_model = body.value("bw_model", settings.value("upscale_bw_model", std::string("upscale-bw-2x")));
+        opts.color_model = body.value("color_model", settings.value("upscale_color_model", std::string("upscale-color-2x")));
+        opts.smart_skip = body.value("smart_skip", settings.value("upscale_smart_skip", true));
+        opts.zero_chroma = body.value("zero_chroma", settings.value("upscale_zero_chroma", true));
+        opts.tile_size = body.value("tile_size", settings.value("upscale_tile_size", 256));
+        opts.tile_overlap = 16;
+        opts.auto_levels = body.value("auto_levels", settings.value("upscale_auto_levels", false));
+        opts.demoire = body.value("demoire", settings.value("upscale_demoire", false));
+        opts.auto_crop = body.value("auto_crop", settings.value("upscale_auto_crop", false));
+        const std::string exec_mode = settings.value("execution_mode", std::string("hybrid"));
+        opts.force_cpu = (exec_mode == "cpu_only" || exec_mode == "cpu");
+
+        const std::string req_format = util::to_lower_ascii(util::trim_ascii(
+            body.value("format", settings.value("upscale_format", std::string("jpeg")))));
+        const std::string actual_format = (req_format == "png") ? "png" : "jpeg";
+        const int quality = std::clamp(body.value("quality", settings.value("upscale_quality", 90)), 60, 100);
+        const bool auto_grayscale = body.value("auto_grayscale", settings.value("upscale_auto_grayscale", true));
+        const bool split_spreads = body.value("split_spreads", settings.value("upscale_split_spreads", false));
+        const bool join_spreads = (!split_spreads) && body.value("join_spreads", settings.value("upscale_join_spreads", false));
+        const int target_volume_mb = std::clamp(
+            body.value("target_volume_mb", settings.value("upscale_target_volume_mb", 0)), 0, 100000);
+        std::string reading_direction = util::to_lower_ascii(util::trim_ascii(
+            body.value("reading_direction", settings.value("reading_order", std::string("auto")))));
+        if (reading_direction != "ltr" && reading_direction != "rtl") {
+            const std::string src_lang = util::to_lower_ascii(settings.value("source_lang", std::string("ja")));
+            reading_direction = (src_lang == "ko" || src_lang == "zh") ? "ltr" : "rtl";
+        }
+
+        auto job = std::make_shared<AppContext::UpscaleArchiveJob>();
+        job->id = "upjob_" + util::generate_uuid_hex().substr(0, 12);
+        job->output_path = output_path_str;
+        job->actual_format = actual_format;
+
+        {
+            std::lock_guard<std::mutex> lock(ctx.upscale_jobs_mutex);
+            ctx.upscale_jobs[job->id] = job;
+        }
+
+        job->worker = std::thread([&ctx, job, input_path_str, output_path_str, opts, actual_format, quality, auto_grayscale, split_spreads, join_spreads, target_volume_mb, reading_direction]() {
+            const auto t_start = std::chrono::steady_clock::now();
+            try {
+                const fs::path src_path(util::utf8_to_wide(input_path_str));
+                const fs::path dst_path(util::utf8_to_wide(output_path_str));
+                std::error_code ec;
+                if (dst_path.has_parent_path()) {
+                    fs::create_directories(dst_path.parent_path(), ec);
+                }
+
+                struct SourceEntry {
+                    std::string name;
+                    fs::path file_path;
+                    mz_uint zip_idx = 0;
+                    bool from_zip = false;
+                };
+                struct FileGuard {
+                    FILE* fp = nullptr;
+                    void close() { if (fp) { fclose(fp); fp = nullptr; } }
+                    ~FileGuard() { close(); }
+                };
+                struct ZipReaderGuard {
+                    mz_zip_archive zip{};
+                    bool open = false;
+                    void close() { if (open) { mz_zip_reader_end(&zip); open = false; } }
+                    ~ZipReaderGuard() { close(); }
+                };
+                struct ZipWriterGuard {
+                    mz_zip_archive zip{};
+                    bool open = false;
+                    bool finalize_and_close() {
+                        if (!open) return true;
+                        const bool ok = mz_zip_writer_finalize_archive(&zip) != 0;
+                        mz_zip_writer_end(&zip);
+                        open = false;
+                        return ok;
+                    }
+                    void abort_and_close() {
+                        if (!open) return;
+                        mz_zip_writer_end(&zip);
+                        open = false;
+                    }
+                    ~ZipWriterGuard() { abort_and_close(); }
+                };
+
+                const fs::path part_path = fs::path(dst_path.wstring() + L".part");
+                struct PartFileCleanup {
+                    fs::path path;
+                    bool active = true;
+                    ~PartFileCleanup() {
+                        if (active && !path.empty()) {
+                            std::error_code rm_ec;
+                            fs::remove(path, rm_ec);
+                        }
+                    }
+                };
+                PartFileCleanup part_cleanup{part_path, true};
+
+                std::vector<SourceEntry> entries;
+                FileGuard zip_fp_guard;
+                ZipReaderGuard in_zip_guard;
+
+                if (fs::is_directory(src_path, ec) && !ec) {
+                    for (const auto& e : fs::directory_iterator(src_path, ec)) {
+                        if (ec) break;
+                        std::error_code f_ec;
+                        if (!e.is_regular_file(f_ec) || f_ec) continue;
+                        const std::string ext = util::to_lower_ascii(util::path_to_utf8(e.path().extension()));
+                        if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp") {
+                            entries.push_back({util::path_to_utf8(e.path().filename()), e.path(), 0, false});
+                        }
+                    }
+                } else {
+                    zip_fp_guard.fp = _wfopen(src_path.c_str(), L"rb");
+                    if (!zip_fp_guard.fp || !mz_zip_reader_init_cfile(&in_zip_guard.zip, zip_fp_guard.fp, 0, 0)) {
+                        throw std::runtime_error("Failed to open input archive: " + input_path_str);
+                    }
+                    in_zip_guard.open = true;
+                    const mz_uint num = mz_zip_reader_get_num_files(&in_zip_guard.zip);
+                    for (mz_uint i = 0; i < num; ++i) {
+                        mz_zip_archive_file_stat st{};
+                        if (!mz_zip_reader_file_stat(&in_zip_guard.zip, i, &st) || st.m_is_directory) continue;
+                        const std::string name(st.m_filename);
+                        const std::string ext = util::to_lower_ascii(util::path_to_utf8(fs::path(util::utf8_to_wide(name)).extension()));
+                        if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp") {
+                            entries.push_back({name, {}, i, true});
+                        }
+                    }
+                }
+
+                std::sort(entries.begin(), entries.end(), [](const SourceEntry& a, const SourceEntry& b) {
+                    return natural_path_less(a.name, b.name);
+                });
+
+                {
+                    std::lock_guard<std::mutex> lk(job->state_mutex);
+                    job->total_pages = static_cast<int>(entries.size());
+                }
+
+                FileGuard out_fp_guard;
+                out_fp_guard.fp = _wfopen(part_path.c_str(), L"wb");
+                if (!out_fp_guard.fp) {
+                    throw std::runtime_error("Failed to open output archive for writing: " + output_path_str);
+                }
+
+                ZipWriterGuard out_zip_guard;
+                if (!mz_zip_writer_init_cfile(&out_zip_guard.zip, out_fp_guard.fp, MZ_ZIP_FLAG_WRITE_ZIP64)) {
+                    throw std::runtime_error("Failed to initialize ZIP64 writer.");
+                }
+                out_zip_guard.open = true;
+
+                std::vector<uint8_t> raw_bytes;
+                std::vector<uint8_t> rgb;
+                std::vector<uint8_t> encoded;
+                VolumeBudgetController mvb(target_volume_mb, entries.size(), /*has_rendered_text=*/false);
+                size_t out_page_num = 0;
+
+                auto encode_and_write_page = [&](const pipeline::PageImage& page) {
+                    if (page.rgb.empty() || page.width <= 0 || page.height <= 0) return;
+                    encoded = mvb.encode_page(
+                        page.rgb.data(),
+                        page.width,
+                        page.height,
+                        page.is_bw,
+                        auto_grayscale,
+                        actual_format,
+                        quality,
+                        out_page_num);
+
+                    char page_name[64];
+                    std::snprintf(page_name, sizeof(page_name), "page_%04zu.%s",
+                                  ++out_page_num, (actual_format == "png" ? "png" : "jpg"));
+                    mz_zip_writer_add_mem(&out_zip_guard.zip, page_name, encoded.data(), encoded.size(), MZ_NO_COMPRESSION);
+                    std::vector<uint8_t>().swap(encoded);
+                };
+
+                std::optional<pipeline::PageImage> pending_portrait;
+                bool was_cancelled = false;
+
+                AppContext::ScopedPipelineJob pipeline_job_guard(ctx);
+                for (size_t idx = 0; idx < entries.size(); ++idx) {
+                    ctx.touch_pipeline_activity();
+                    // Handle pause / cancel cleanly
+                    {
+                        std::unique_lock<std::mutex> lk(job->state_mutex);
+                        while (job->pause_requested.load() && !job->cancel_requested.load()) {
+                            job->status = "paused";
+                            job->pause_cv.wait(lk);
+                        }
+                        if (job->cancel_requested.load()) {
+                            job->status = "cancelled";
+                            was_cancelled = true;
+                            break;
+                        }
+                        job->status = "running";
+                    }
+
+                    const auto& ent = entries[idx];
+                    raw_bytes.clear();
+                    if (ent.from_zip) {
+                        size_t sz = 0;
+                        void* ptr = mz_zip_reader_extract_to_heap(&in_zip_guard.zip, ent.zip_idx, &sz, 0);
+                        if (ptr && sz > 0) {
+                            raw_bytes.assign(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + sz);
+                        }
+                        if (ptr) mz_free(ptr);
+                    } else {
+                        if (auto b = util::read_file_bytes(ent.file_path)) {
+                            raw_bytes = std::move(*b);
+                        }
+                    }
+
+                    if (raw_bytes.empty()) continue;
+
+                    int w = 0, h = 0, ch = 0;
+                    rgb.clear();
+                    util::StbiPtr dec(stbi_load_from_memory(
+                        raw_bytes.data(), static_cast<int>(raw_bytes.size()), &w, &h, &ch, 3));
+                    if (dec && w > 0 && h > 0) {
+                        rgb.assign(dec.get(), dec.get() + static_cast<size_t>(w) * static_cast<size_t>(h) * 3ULL);
+                    } else if (!util::decode_image_wic(raw_bytes.data(), raw_bytes.size(), 3, rgb, w, h) || rgb.empty()) {
+                        continue;
+                    }
+                    dec.reset();
+                    std::vector<uint8_t>().swap(raw_bytes);
+
+                    pipeline::UpscaleResult ures;
+                    {
+                        std::lock_guard<std::mutex> lk(ctx.inference_mutex);
+                        if (!ctx.upscaler) {
+                            ctx.upscaler = std::make_unique<pipeline::ImageUpscaler>(*ctx.model_manager);
+                        }
+                        ures = ctx.upscaler->upscale_rgb(rgb.data(), w, h, opts);
+                    }
+                    std::vector<uint8_t>().swap(rgb);
+
+                    pipeline::PageImage cur_page;
+                    cur_page.rgb = std::move(ures.rgb);
+                    cur_page.width = ures.width;
+                    cur_page.height = ures.height;
+                    cur_page.is_bw = ures.is_bw;
+
+                    if (split_spreads &&
+                        static_cast<double>(cur_page.width) > static_cast<double>(cur_page.height) * 1.25) {
+                        auto halves = pipeline::ImageUpscaler::split_wide_spread(
+                            cur_page.rgb.data(), cur_page.width, cur_page.height, cur_page.is_bw, reading_direction);
+                        std::vector<uint8_t>().swap(cur_page.rgb);
+                        for (auto& half : halves) {
+                            encode_and_write_page(half);
+                            std::vector<uint8_t>().swap(half.rgb);
+                        }
+                    } else if (join_spreads) {
+                        const bool is_portrait = (cur_page.height > cur_page.width);
+                        if (idx == 0 || !is_portrait) {
+                            if (pending_portrait.has_value()) {
+                                encode_and_write_page(*pending_portrait);
+                                pending_portrait.reset();
+                            }
+                            encode_and_write_page(cur_page);
+                            std::vector<uint8_t>().swap(cur_page.rgb);
+                        } else if (!pending_portrait.has_value()) {
+                            pending_portrait = std::move(cur_page);
+                        } else if (std::abs(pending_portrait->height - cur_page.height) <=
+                                   std::max(16, pending_portrait->height / 20)) {
+                            auto joined = pipeline::ImageUpscaler::join_portrait_pages(
+                                *pending_portrait, cur_page, reading_direction);
+                            pending_portrait.reset();
+                            std::vector<uint8_t>().swap(cur_page.rgb);
+                            encode_and_write_page(joined);
+                            std::vector<uint8_t>().swap(joined.rgb);
+                        } else {
+                            encode_and_write_page(*pending_portrait);
+                            pending_portrait = std::move(cur_page);
+                        }
+                    } else {
+                        encode_and_write_page(cur_page);
+                        std::vector<uint8_t>().swap(cur_page.rgb);
+                    }
+
+                    {
+                        std::lock_guard<std::mutex> lk(job->state_mutex);
+                        job->current_page = static_cast<int>(idx + 1);
+                        if (ures.skipped) ++job->skipped_pages;
+                        if (ures.is_bw) ++job->bw_pages; else ++job->color_pages;
+                        job->elapsed_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_start).count();
+                    }
+                }
+
+                if (was_cancelled) {
+                    pending_portrait.reset();
+                    out_zip_guard.abort_and_close();
+                    out_fp_guard.close();
+                    in_zip_guard.close();
+                    zip_fp_guard.close();
+                    // part_cleanup removes part_path on scope exit
+                    std::lock_guard<std::mutex> lk(job->state_mutex);
+                    job->status = "cancelled";
+                    job->output_bytes = 0ULL;
+                    job->elapsed_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_start).count();
+                    return;
+                }
+
+                if (pending_portrait.has_value()) {
+                    encode_and_write_page(*pending_portrait);
+                    pending_portrait.reset();
+                }
+
+                const bool finalized_ok = out_zip_guard.finalize_and_close();
+                out_fp_guard.close();
+                in_zip_guard.close();
+                zip_fp_guard.close();
+                if (!finalized_ok) {
+                    throw std::runtime_error("Failed to finalize ZIP64 output archive.");
+                }
+
+                if (!MoveFileExW(part_path.c_str(), dst_path.c_str(),
+                                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                    throw std::runtime_error("Failed to atomically move completed archive to destination.");
+                }
+                part_cleanup.active = false;
+
+                std::error_code sz_ec;
+                const uint64_t out_sz = fs::file_size(dst_path, sz_ec);
+                const uint64_t final_bytes = sz_ec ? 0ULL : out_sz;
+                {
+                    std::lock_guard<std::mutex> mlk(g_upscale_mvb_mutex);
+                    g_upscale_mvb_stats[job->id] = mvb.finalize_stats(final_bytes);
+                }
+                std::lock_guard<std::mutex> lk(job->state_mutex);
+                if (job->status != "cancelled") {
+                    job->status = "done";
+                }
+                job->output_bytes = final_bytes;
+                job->elapsed_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_start).count();
+            } catch (const std::exception& ex) {
+                std::lock_guard<std::mutex> lk(job->state_mutex);
+                job->status = "error";
+                job->error = ex.what();
+                job->elapsed_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_start).count();
+            }
+        });
+
+        send_json(res, {
+            {"ok", true},
+            {"job_id", job->id},
+            {"actual_format", actual_format},
+        });
+    });
+
+    server.Get(R"(/api/upscale/job/([^/]+))", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        const std::string jid = req.matches[1].str();
+        std::shared_ptr<AppContext::UpscaleArchiveJob> job;
+        {
+            std::lock_guard<std::mutex> lk(ctx.upscale_jobs_mutex);
+            auto it = ctx.upscale_jobs.find(jid);
+            if (it != ctx.upscale_jobs.end()) job = it->second;
+        }
+        if (!job) {
+            send_json(res, {{"detail", "Upscale job not found: " + jid}}, 404);
+            return;
+        }
+        MvbStats mvb_out;
+        {
+            std::lock_guard<std::mutex> mlk(g_upscale_mvb_mutex);
+            auto mit = g_upscale_mvb_stats.find(jid);
+            if (mit != g_upscale_mvb_stats.end()) mvb_out = mit->second;
+        }
+        std::lock_guard<std::mutex> lk(job->state_mutex);
+        send_json(res, {
+            {"ok", true},
+            {"job_id", job->id},
+            {"status", job->status},
+            {"current_page", job->current_page},
+            {"total_pages", job->total_pages},
+            {"skipped_pages", job->skipped_pages},
+            {"bw_pages", job->bw_pages},
+            {"color_pages", job->color_pages},
+            {"output_path", job->output_path},
+            {"actual_format", job->actual_format},
+            {"output_bytes", job->output_bytes},
+            {"elapsed_ms", std::round(job->elapsed_ms * 10.0) / 10.0},
+            {"error", job->error},
+            {"mvb_stats", mvb_out.to_json()},
+        });
+    });
+
+    server.Post(R"(/api/upscale/job/([^/]+)/pause)", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        const std::string jid = req.matches[1].str();
+        std::shared_ptr<AppContext::UpscaleArchiveJob> job;
+        {
+            std::lock_guard<std::mutex> lk(ctx.upscale_jobs_mutex);
+            auto it = ctx.upscale_jobs.find(jid);
+            if (it != ctx.upscale_jobs.end()) job = it->second;
+        }
+        if (!job) { send_json(res, {{"detail", "Upscale job not found."}}, 404); return; }
+        {
+            std::lock_guard<std::mutex> lk(job->state_mutex);
+            job->pause_requested.store(true);
+            job->pause_cv.notify_all();
+        }
+        send_json(res, {{"ok", true}, {"job_id", jid}, {"status", "paused"}});
+    });
+
+    server.Post(R"(/api/upscale/job/([^/]+)/resume)", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        const std::string jid = req.matches[1].str();
+        std::shared_ptr<AppContext::UpscaleArchiveJob> job;
+        {
+            std::lock_guard<std::mutex> lk(ctx.upscale_jobs_mutex);
+            auto it = ctx.upscale_jobs.find(jid);
+            if (it != ctx.upscale_jobs.end()) job = it->second;
+        }
+        if (!job) { send_json(res, {{"detail", "Upscale job not found."}}, 404); return; }
+        {
+            std::lock_guard<std::mutex> lk(job->state_mutex);
+            job->pause_requested.store(false);
+            job->pause_cv.notify_all();
+        }
+        send_json(res, {{"ok", true}, {"job_id", jid}, {"status", "running"}});
+    });
+
+    server.Post(R"(/api/upscale/job/([^/]+)/cancel)", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        const std::string jid = req.matches[1].str();
+        std::shared_ptr<AppContext::UpscaleArchiveJob> job;
+        {
+            std::lock_guard<std::mutex> lk(ctx.upscale_jobs_mutex);
+            auto it = ctx.upscale_jobs.find(jid);
+            if (it != ctx.upscale_jobs.end()) job = it->second;
+        }
+        if (!job) { send_json(res, {{"detail", "Upscale job not found."}}, 404); return; }
+        {
+            std::lock_guard<std::mutex> lk(job->state_mutex);
+            job->cancel_requested.store(true);
+            job->pause_requested.store(false);
+            job->pause_cv.notify_all();
+        }
+        send_json(res, {{"ok", true}, {"job_id", jid}, {"status", "cancelled"}});
+    });
+
+    // [H] Generate 2x2 Before/After Comparison Sheet PNG next to output archive
+    server.Post("/api/upscale/comparison-sheet", [](const httplib::Request& req, httplib::Response& res) {
+        const json body = json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object()) {
+            send_json(res, {{"detail", "Invalid JSON object in /api/upscale/comparison-sheet."}}, 400);
+            return;
+        }
+        const std::string input_path_str = util::trim_ascii(body.value("input_path", std::string("")));
+        const std::string output_path_str = util::trim_ascii(body.value("output_path", std::string("")));
+        if (input_path_str.empty() || output_path_str.empty()) {
+            send_json(res, {{"detail", "Both 'input_path' and 'output_path' are required."}}, 400);
+            return;
+        }
+
+        auto load_archive_page = [](const fs::path& src_path, size_t req_idx, std::vector<uint8_t>& out_rgb, int& out_w, int& out_h, size_t& total_out) -> bool {
+            out_rgb.clear();
+            out_w = 0;
+            out_h = 0;
+            total_out = 0;
+            std::error_code ec;
+            std::vector<uint8_t> raw;
+            if (fs::is_directory(src_path, ec) && !ec) {
+                std::vector<fs::path> files;
+                for (const auto& e : fs::directory_iterator(src_path, ec)) {
+                    if (ec) break;
+                    std::error_code f_ec;
+                    if (!e.is_regular_file(f_ec) || f_ec) continue;
+                    const std::string ext = util::to_lower_ascii(util::path_to_utf8(e.path().extension()));
+                    if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp") {
+                        files.push_back(e.path());
+                    }
+                }
+                std::sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) {
+                    return natural_path_less(util::path_to_utf8(a.filename()), util::path_to_utf8(b.filename()));
+                });
+                total_out = files.size();
+                if (files.empty()) return false;
+                const size_t pick = std::min(req_idx, files.size() - 1);
+                if (auto b = util::read_file_bytes(files[pick])) raw = std::move(*b);
+            } else {
+                FILE* fp = _wfopen(src_path.c_str(), L"rb");
+                if (!fp) return false;
+                mz_zip_archive zip{};
+                if (!mz_zip_reader_init_cfile(&zip, fp, 0, 0)) {
+                    fclose(fp);
+                    return false;
+                }
+                std::vector<std::pair<std::string, mz_uint>> items;
+                const mz_uint num = mz_zip_reader_get_num_files(&zip);
+                for (mz_uint i = 0; i < num; ++i) {
+                    mz_zip_archive_file_stat st{};
+                    if (!mz_zip_reader_file_stat(&zip, i, &st) || st.m_is_directory) continue;
+                    const std::string name(st.m_filename);
+                    const std::string ext = util::to_lower_ascii(util::path_to_utf8(fs::path(util::utf8_to_wide(name)).extension()));
+                    if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp") {
+                        items.push_back({name, i});
+                    }
+                }
+                std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+                    return natural_path_less(a.first, b.first);
+                });
+                total_out = items.size();
+                if (!items.empty()) {
+                    const size_t pick = std::min(req_idx, items.size() - 1);
+                    size_t sz = 0;
+                    void* ptr = mz_zip_reader_extract_to_heap(&zip, items[pick].second, &sz, 0);
+                    if (ptr && sz > 0) {
+                        raw.assign(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + sz);
+                    }
+                    if (ptr) mz_free(ptr);
+                }
+                mz_zip_reader_end(&zip);
+                fclose(fp);
+            }
+            if (raw.empty()) return false;
+            int ch = 0;
+            std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> dec(
+                stbi_load_from_memory(raw.data(), static_cast<int>(raw.size()), &out_w, &out_h, &ch, 3),
+                &stbi_image_free);
+            if (dec && out_w > 0 && out_h > 0) {
+                out_rgb.assign(dec.get(), dec.get() + static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 3ULL);
+                return true;
+            }
+            return util::decode_image_wic(raw.data(), raw.size(), 3, out_rgb, out_w, out_h) && !out_rgb.empty();
+        };
+
+        auto crop_region = [](const std::vector<uint8_t>& rgb, int w, int h, int cx, int cy, int cw, int ch) {
+            cw = std::clamp(cw, 1, w);
+            ch = std::clamp(ch, 1, h);
+            const int x0 = std::clamp(cx - cw / 2, 0, std::max(0, w - cw));
+            const int y0 = std::clamp(cy - ch / 2, 0, std::max(0, h - ch));
+            std::vector<uint8_t> out(static_cast<size_t>(cw) * static_cast<size_t>(ch) * 3ULL);
+            for (int y = 0; y < ch; ++y) {
+                const uint8_t* srow = rgb.data() + (static_cast<size_t>(y0 + y) * static_cast<size_t>(w) + static_cast<size_t>(x0)) * 3ULL;
+                uint8_t* drow = out.data() + static_cast<size_t>(y) * static_cast<size_t>(cw) * 3ULL;
+                std::memcpy(drow, srow, static_cast<size_t>(cw) * 3ULL);
+            }
+            return out;
+        };
+
+        const fs::path in_path(util::utf8_to_wide(input_path_str));
+        const fs::path out_path(util::utf8_to_wide(output_path_str));
+
+        constexpr int kCell = 512;
+        constexpr int kDiv = 4;
+        constexpr int kSheetW = kCell * 2 + kDiv;
+        constexpr int kSheetH = kCell * 2 + kDiv;
+        std::vector<uint8_t> sheet(static_cast<size_t>(kSheetW) * static_cast<size_t>(kSheetH) * 3ULL, 24);
+        // Fill divider lines with warm amber RGB(245, 158, 11)
+        for (int y = 0; y < kSheetH; ++y) {
+            for (int x = kCell; x < kCell + kDiv; ++x) {
+                const size_t o = (static_cast<size_t>(y) * kSheetW + static_cast<size_t>(x)) * 3ULL;
+                sheet[o] = 245; sheet[o + 1] = 158; sheet[o + 2] = 11;
+            }
+        }
+        for (int y = kCell; y < kCell + kDiv; ++y) {
+            for (int x = 0; x < kSheetW; ++x) {
+                const size_t o = (static_cast<size_t>(y) * kSheetW + static_cast<size_t>(x)) * 3ULL;
+                sheet[o] = 245; sheet[o + 1] = 158; sheet[o + 2] = 11;
+            }
+        }
+
+        auto blit_cell = [&](const std::vector<uint8_t>& cell, int ox, int oy) {
+            if (cell.size() < static_cast<size_t>(kCell) * static_cast<size_t>(kCell) * 3ULL) return;
+            for (int y = 0; y < kCell; ++y) {
+                const uint8_t* srow = cell.data() + static_cast<size_t>(y) * kCell * 3ULL;
+                uint8_t* drow = sheet.data() + (static_cast<size_t>(oy + y) * kSheetW + static_cast<size_t>(ox)) * 3ULL;
+                std::memcpy(drow, srow, static_cast<size_t>(kCell) * 3ULL);
+            }
+        };
+
+        size_t total_in = 0, total_out = 0;
+        std::vector<uint8_t> b_rgb, a_rgb;
+        int bw = 0, bh = 0, aw = 0, ah = 0;
+        if (!load_archive_page(in_path, 0, b_rgb, bw, bh, total_in) ||
+            !load_archive_page(out_path, 0, a_rgb, aw, ah, total_out)) {
+            send_json(res, {{"detail", "Failed to read sample pages from input/output archives."}}, 400);
+            return;
+        }
+
+        const size_t sample_indices[2] = {
+            (total_in >= 3) ? 1ULL : 0ULL,
+            (total_in >= 4) ? (total_in / 2ULL) : ((total_in >= 2) ? 1ULL : 0ULL),
+        };
+
+        for (int row = 0; row < 2; ++row) {
+            load_archive_page(in_path, sample_indices[row], b_rgb, bw, bh, total_in);
+            load_archive_page(out_path, sample_indices[row], a_rgb, aw, ah, total_out);
+            if (b_rgb.empty() || a_rgb.empty()) continue;
+
+            const int a_cw = std::min(kCell, aw);
+            const int a_ch = std::min(kCell, ah);
+            const int b_cw = std::max(32, static_cast<int>(std::lround(static_cast<double>(a_cw) * bw / std::max(1, aw))));
+            const int b_ch = std::max(32, static_cast<int>(std::lround(static_cast<double>(a_ch) * bh / std::max(1, ah))));
+
+            auto a_crop = crop_region(a_rgb, aw, ah, aw / 2, ah / 2, a_cw, a_ch);
+            if (a_cw != kCell || a_ch != kCell) {
+                a_crop = pipeline::ImageUpscaler::resize_fast_area_parallel(a_crop.data(), a_cw, a_ch, kCell, kCell);
+            }
+            auto b_crop = crop_region(b_rgb, bw, bh, bw / 2, bh / 2, b_cw, b_ch);
+            b_crop = pipeline::ImageUpscaler::resize_fast_area_parallel(b_crop.data(), b_cw, b_ch, kCell, kCell);
+
+            const int oy = row * (kCell + kDiv);
+            blit_cell(b_crop, 0, oy);
+            blit_cell(a_crop, kCell + kDiv, oy);
+        }
+
+        std::vector<uint8_t> png_buf;
+        auto cb = [](void* ctx_p, void* data, int sz) {
+            auto* v = static_cast<std::vector<uint8_t>*>(ctx_p);
+            const auto* p = static_cast<const uint8_t*>(data);
+            v->insert(v->end(), p, p + sz);
+        };
+        stbi_write_png_to_func(cb, &png_buf, kSheetW, kSheetH, 3, sheet.data(), kSheetW * 3);
+
+        fs::path sheet_path = out_path.parent_path() / (out_path.stem().wstring() + L"_comparison_2x2.png");
+        std::string err;
+        if (!util::atomic_write_bytes(sheet_path, png_buf.data(), png_buf.size(), &err)) {
+            send_json(res, {{"detail", "Failed to save comparison sheet: " + err}}, 500);
+            return;
+        }
+
+        std::error_code sh_ec;
+        const std::wstring sheet_name_w = sheet_path.filename().wstring();
+        const std::wstring kSuffix = L"_comparison_2x2.png";
+        const bool suffix_ok = sheet_name_w.size() >= kSuffix.size() &&
+                               sheet_name_w.compare(sheet_name_w.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0;
+        if (suffix_ok && fs::is_regular_file(sheet_path, sh_ec) && !sh_ec) {
+            ShellExecuteW(nullptr, L"open", sheet_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        send_json(res, {
+            {"ok", true},
+            {"sheet_path", util::path_to_utf8(sheet_path)},
         });
     });
 

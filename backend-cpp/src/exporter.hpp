@@ -53,6 +53,65 @@ enum class ExportImageFormat {
     Jpg,
 };
 
+struct MvbStats {
+    int target_mb = 0;
+    double final_mb = 0.0;
+    int full_quality_pages = 0;
+    int tuned_pages = 0;
+    int resized_pages = 0;
+
+    nlohmann::json to_json() const {
+        return {
+            {"target_mb", target_mb},
+            {"final_mb", std::round(final_mb * 100.0) / 100.0},
+            {"full_quality_pages", full_quality_pages},
+            {"tuned_pages", tuned_pages},
+            {"resized_pages", resized_pages},
+        };
+    }
+};
+
+// MVB v2: Global Format-Preserving Volume Rate Controller (strict ceiling, running surplus pool)
+class VolumeBudgetController {
+public:
+    VolumeBudgetController(int target_volume_mb, size_t total_pages, bool has_rendered_text = false);
+
+    bool enabled() const noexcept { return target_total_bytes_ > 0; }
+    uint64_t next_page_budget(size_t page_index) const noexcept;
+    void record_passthrough(uint64_t bytes) noexcept {
+        bytes_written_ += bytes;
+        ++full_quality_pages_;
+    }
+    void record_written(uint64_t bytes) noexcept { bytes_written_ += bytes; }
+
+    std::vector<uint8_t> encode_page(
+        const uint8_t* rgb,
+        int width,
+        int height,
+        bool is_bw,
+        bool auto_grayscale,
+        const std::string& format,
+        int max_quality,
+        size_t page_index,
+        int* out_width = nullptr,
+        int* out_height = nullptr);
+
+    MvbStats finalize_stats(uint64_t final_archive_bytes = 0) const noexcept;
+
+private:
+    int target_mb_ = 0;
+    uint64_t target_total_bytes_ = 0;
+    size_t total_pages_ = 1;
+    uint64_t base_budget_ = 0;
+    uint64_t bytes_written_ = 0;
+    bool has_rendered_text_ = false;
+    int full_quality_pages_ = 0;
+    int tuned_pages_ = 0;
+    int resized_pages_ = 0;
+    std::vector<uint8_t> probe_buf_;
+    std::vector<uint8_t> post_buf_;
+};
+
 // Local image cache utilities (`/api/cache/images/{image_id}.{ext}`) & pinned project cache
 std::filesystem::path get_image_cache_dir();
 std::filesystem::path get_thumb_cache_dir();
@@ -90,6 +149,9 @@ std::vector<uint8_t> decode_export_image_reference(const std::string& ref, int p
 constexpr size_t kMaxArchivePages = 25000;
 constexpr uint64_t kMaxArchiveUncompressedBytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;  // 32 GiB
 
+// Sync Auto-Normalize import width cap with active upscale_preset ("collector"/"archival" -> 3840px)
+void set_import_upscale_preset(const std::string& preset) noexcept;
+
 // `POST /api/import/archive` - extract valid comic page images from `.cbz`/`.zip` in natural page order
 std::vector<ExtractedArchivePage> extract_archive_pages(
     const std::vector<uint8_t>& archive_bytes,
@@ -121,7 +183,9 @@ void build_cbz_to_file(
     const std::filesystem::path& output_path,
     ExportImageFormat image_format = ExportImageFormat::Original,
     int jpeg_quality = 95,
-    bool smart_ssim_export = true);
+    bool smart_ssim_export = true,
+    int target_volume_mb = 0,
+    MvbStats* mvb_stats_out = nullptr);
 
 // `POST /api/export/pdf` - native C++ PDF 1.4 multi-page writer (JPEG DCTDecode + lossless FlateDecode)
 std::vector<uint8_t> build_pdf_bytes(
@@ -132,7 +196,9 @@ std::vector<uint8_t> build_pdf_bytes(
 void build_pdf_to_file(
     const std::vector<DiskExportPageEntry>& pages,
     const std::filesystem::path& output_path,
-    bool smart_ssim_export = true);
+    bool smart_ssim_export = true,
+    int target_volume_mb = 0,
+    MvbStats* mvb_stats_out = nullptr);
 
 // Package arbitrary named binary buffers (e.g. multi-page `.psd` files) into a `.zip` archive
 std::vector<uint8_t> build_zip_from_named_buffers(

@@ -76,6 +76,7 @@ const SHORTCUT_GROUPS = [
       { keys: 'Alt+2', action: 'Run OCR' },
       { keys: 'Alt+3', action: 'Run Inpainting' },
       { keys: 'Alt+4', action: 'Run Translation' },
+      { keys: 'Alt+5', action: 'Run Upscale (Active Page)' },
     ],
   },
   {
@@ -136,7 +137,7 @@ function MenuItem({
         ) : (
           <span className="w-3.5 h-3.5 shrink-0" />
         )}
-        <span className="truncate">{label}</span>
+        <span className="whitespace-nowrap">{label}</span>
       </span>
       {shortcut && (
         <span className="font-mono text-[10px] text-studio-text-muted shrink-0">
@@ -192,6 +193,7 @@ export default function MenuBar({
   onProcessProject,
   onProcessSelectedPages,
   onProcessSelectedLayers,
+  onUpscaleProject,
   onOpenBatchQueue,
   onRunStage,
   onFitScreen,
@@ -396,6 +398,11 @@ export default function MenuBar({
         if (e.key === '4') {
           e.preventDefault();
           onRunStage?.('translate');
+          return;
+        }
+        if (e.key === '5') {
+          e.preventDefault();
+          onRunStage?.('upscale');
           return;
         }
       }
@@ -775,7 +782,7 @@ export default function MenuBar({
             {openMenu === 'process' && (
               <div
                 role="menu"
-                className="absolute left-0 top-full mt-0.5 w-64 rounded-studio border border-studio-border bg-studio-panel p-1 shadow-lg z-50"
+                className="absolute left-0 top-full mt-0.5 min-w-[275px] w-max rounded-studio border border-studio-border bg-studio-panel p-1 shadow-lg z-50"
               >
                 <MenuItem
                   icon={Play}
@@ -809,13 +816,31 @@ export default function MenuBar({
                   }
                   onClick={() => runAndClose(onProcessSelectedLayers)}
                 />
+                {onUpscaleProject && (
+                  <MenuItem
+                    icon={Wand2}
+                    label={`Upscale Current Project${hasPages ? ` (${pagesCount})` : ''}`}
+                    disabled={!isWorkspaceUnlocked || !hasPages || isProcessing}
+                    onClick={() => runAndClose(onUpscaleProject)}
+                  />
+                )}
                 {onOpenBatchQueue && (
                   <>
                     <MenuSeparator />
                     <MenuItem
                       icon={Layers}
-                      label="Batch Series Queue (Multi-Manga)…"
-                      onClick={() => runAndClose(onOpenBatchQueue)}
+                      label="Batch Series Queue (TL Only)…"
+                      onClick={() => runAndClose(() => onOpenBatchQueue('tl'))}
+                    />
+                    <MenuItem
+                      icon={Sparkles}
+                      label="Batch Series Queue (TL + Upscale)…"
+                      onClick={() => runAndClose(() => onOpenBatchQueue('tl_upscale'))}
+                    />
+                    <MenuItem
+                      icon={Wand2}
+                      label="Batch Series Upscale (Upscale Only)…"
+                      onClick={() => runAndClose(() => onOpenBatchQueue('upscale'))}
                     />
                   </>
                 )}
@@ -848,6 +873,13 @@ export default function MenuBar({
                   shortcut="Alt+4"
                   disabled={!isWorkspaceUnlocked || !hasActivePage || isProcessing}
                   onClick={() => runAndClose(() => onRunStage?.('translate'))}
+                />
+                <MenuItem
+                  icon={Wand2}
+                  label="Run Upscale (Active Page)"
+                  shortcut="Alt+5"
+                  disabled={!isWorkspaceUnlocked || !hasActivePage || isProcessing}
+                  onClick={() => runAndClose(() => onRunStage?.('upscale'))}
                 />
               </div>
             )}
@@ -1135,7 +1167,7 @@ export default function MenuBar({
                     Vellum
                   </div>
                   <div className="text-[11px] font-mono text-studio-text-muted">
-                    Vellum v3.1.0 — Native C++17 + ONNX Runtime · Zero Python
+                    Vellum v3.2.0 — Native C++17 + ONNX Runtime · Zero Python
                   </div>
                 </div>
               </div>

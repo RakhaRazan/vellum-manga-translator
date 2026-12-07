@@ -1790,7 +1790,9 @@ void Yolo11SegBackend::applyV25CvStack(
     const auto room_polys = computePageRoomPolygons(
         rgbData, width, height, seeds, bubble_rects, &refined_page_mask, config.enable_waist_cut);
     for (size_t i = 0; i < result.detections.size() && i < room_polys.size(); ++i) {
-        result.detections[i].room_polygon = room_polys[i];
+        if (result.detections[i].room_polygon.size() < 4 && room_polys[i].size() >= 4) {
+            result.detections[i].room_polygon = room_polys[i];
+        }
     }
 
     // #15: Discrete Curvature + Ray-Casting Speaker Clustering

@@ -1,4 +1,5 @@
 #include "settings_manager.hpp"
+#include "exporter.hpp"
 #include "pipeline/ort_provider.hpp"
 #include "utils.hpp"
 
@@ -587,7 +588,7 @@ fs::path SettingsManager::default_settings_path() {
     if (auto env_path = util::get_env_wide(L"MANGA_SETTINGS_PATH")) {
         return fs::path(*env_path);
     }
-    return util::get_portable_root_dir() / L"settings.json";
+    return util::get_writable_data_dir() / L"settings.json";
 }
 
 SettingsManager::SettingsManager(std::optional<fs::path> custom_path)
@@ -861,6 +862,24 @@ json SettingsManager::build_default_settings() {
         {"default_line_height", 1.18},
         {"default_align", "center"},
         {"all_caps", false},
+        // v3.2.0 Native ONNX Upscaler settings
+        {"upscale_mode", "off"},
+        {"upscale_preset", "commercial"},
+        {"upscale_model_routing", "auto"},
+        {"upscale_bw_model", "upscale-bw-2x"},
+        {"upscale_color_model", "upscale-color-2x"},
+        {"upscale_smart_skip", true},
+        {"upscale_format", "jpeg"},
+        {"upscale_quality", 90},
+        {"upscale_auto_grayscale", true},
+        {"upscale_zero_chroma", true},
+        {"upscale_tile_size", 256},
+        {"upscale_auto_levels", false},
+        {"upscale_demoire", false},
+        {"upscale_auto_crop", false},
+        {"upscale_split_spreads", false},
+        {"upscale_join_spreads", false},
+        {"upscale_target_volume_mb", 0},
     };
 }
 
@@ -1333,6 +1352,114 @@ json SettingsManager::sanitize_and_merge(const json& raw, const json& base) cons
         ? coerce_bool(raw["all_caps"], current.value("all_caps", false))
         : current.value("all_caps", false);
 
+    // v3.2.0 Native ONNX Upscaler settings
+    std::string upscale_mode = current.value("upscale_mode", std::string("off"));
+    if (raw.contains("upscale_mode") && !raw["upscale_mode"].is_null()) {
+        const std::string m = util::to_lower_ascii(util::trim_ascii(json_to_string(raw["upscale_mode"])));
+        if (m == "off" || m == "on_export" || m == "after_translate") upscale_mode = m;
+    }
+
+    std::string upscale_preset = current.value("upscale_preset", std::string("commercial"));
+    if (raw.contains("upscale_preset") && !raw["upscale_preset"].is_null()) {
+        const std::string p = util::to_lower_ascii(util::trim_ascii(json_to_string(raw["upscale_preset"])));
+        if (p == "compact" || p == "commercial" || p == "collector" || p == "archival") upscale_preset = p;
+    }
+    set_import_upscale_preset(upscale_preset);
+
+    std::string upscale_model_routing = current.value("upscale_model_routing", std::string("auto"));
+    if (raw.contains("upscale_model_routing") && !raw["upscale_model_routing"].is_null()) {
+        const std::string r = util::to_lower_ascii(util::trim_ascii(json_to_string(raw["upscale_model_routing"])));
+        if (r == "auto" || r == "force_bw" || r == "force_color" || r == "classic") upscale_model_routing = r;
+    }
+
+    std::string upscale_bw_model = current.value("upscale_bw_model", std::string("upscale-bw-2x"));
+    const bool bw_explicit = raw.contains("upscale_bw_model") && !raw["upscale_bw_model"].is_null();
+    if (bw_explicit) {
+        const std::string v = util::trim_ascii(json_to_string(raw["upscale_bw_model"]));
+        if (!v.empty()) upscale_bw_model = v;
+    } else if (upscale_bw_model == "upscale-bw-uniscale") {
+        // Safe migration: prefer fast 2x default when uniscale wasn't explicitly selected
+        std::error_code ec;
+        const bool has_uniscale = std::filesystem::exists(std::filesystem::path("models") / "upscale" / "4x-UniScale-Balanced.onnx", ec);
+        const bool has_2x = std::filesystem::exists(std::filesystem::path("models") / "upscale" / "Ani4Kv2_2x.onnx", ec);
+        if (!has_uniscale || has_2x) {
+            upscale_bw_model = "upscale-bw-2x";
+        }
+    }
+
+    std::string upscale_color_model = current.value("upscale_color_model", std::string("upscale-color-2x"));
+    const bool color_explicit = raw.contains("upscale_color_model") && !raw["upscale_color_model"].is_null();
+    if (color_explicit) {
+        const std::string v = util::trim_ascii(json_to_string(raw["upscale_color_model"]));
+        if (!v.empty()) upscale_color_model = v;
+    } else if (upscale_color_model == "upscale-color-realesrgan-anime") {
+        // Safe migration: prefer fast 2x Color default when Balanced_2x.onnx is installed
+        std::error_code ec;
+        if (std::filesystem::exists(std::filesystem::path("models") / "upscale" / "Balanced_2x.onnx", ec)) {
+            upscale_color_model = "upscale-color-2x";
+        }
+    }
+
+    const bool upscale_smart_skip = (raw.contains("upscale_smart_skip") && !raw["upscale_smart_skip"].is_null())
+        ? coerce_bool(raw["upscale_smart_skip"], current.value("upscale_smart_skip", true))
+        : current.value("upscale_smart_skip", true);
+
+    std::string upscale_format = current.value("upscale_format", std::string("jpeg"));
+    if (raw.contains("upscale_format") && !raw["upscale_format"].is_null()) {
+        const std::string f = util::to_lower_ascii(util::trim_ascii(json_to_string(raw["upscale_format"])));
+        if (f == "jpeg" || f == "jpg") upscale_format = "jpeg";
+        else if (f == "webp" || f == "png") upscale_format = f;
+    }
+
+    const int upscale_quality = (raw.contains("upscale_quality") && !raw["upscale_quality"].is_null())
+        ? clamp_int(raw["upscale_quality"], 60, 100, current.value("upscale_quality", 90))
+        : current.value("upscale_quality", 90);
+
+    const bool upscale_auto_grayscale = (raw.contains("upscale_auto_grayscale") && !raw["upscale_auto_grayscale"].is_null())
+        ? coerce_bool(raw["upscale_auto_grayscale"], current.value("upscale_auto_grayscale", true))
+        : current.value("upscale_auto_grayscale", true);
+
+    const bool upscale_zero_chroma = (raw.contains("upscale_zero_chroma") && !raw["upscale_zero_chroma"].is_null())
+        ? coerce_bool(raw["upscale_zero_chroma"], current.value("upscale_zero_chroma", true))
+        : current.value("upscale_zero_chroma", true);
+
+    int upscale_tile_size = (raw.contains("upscale_tile_size") && !raw["upscale_tile_size"].is_null())
+        ? clamp_int(raw["upscale_tile_size"], 256, 512, current.value("upscale_tile_size", 256))
+        : current.value("upscale_tile_size", 256);
+    upscale_tile_size = (upscale_tile_size <= 384) ? 256 : 512;
+
+    const bool upscale_auto_levels = (raw.contains("upscale_auto_levels") && !raw["upscale_auto_levels"].is_null())
+        ? coerce_bool(raw["upscale_auto_levels"], current.value("upscale_auto_levels", false))
+        : current.value("upscale_auto_levels", false);
+
+    const bool upscale_demoire = (raw.contains("upscale_demoire") && !raw["upscale_demoire"].is_null())
+        ? coerce_bool(raw["upscale_demoire"], current.value("upscale_demoire", false))
+        : current.value("upscale_demoire", false);
+
+    const bool upscale_auto_crop = (raw.contains("upscale_auto_crop") && !raw["upscale_auto_crop"].is_null())
+        ? coerce_bool(raw["upscale_auto_crop"], current.value("upscale_auto_crop", false))
+        : current.value("upscale_auto_crop", false);
+
+    bool upscale_split_spreads = (raw.contains("upscale_split_spreads") && !raw["upscale_split_spreads"].is_null())
+        ? coerce_bool(raw["upscale_split_spreads"], current.value("upscale_split_spreads", false))
+        : current.value("upscale_split_spreads", false);
+
+    bool upscale_join_spreads = (raw.contains("upscale_join_spreads") && !raw["upscale_join_spreads"].is_null())
+        ? coerce_bool(raw["upscale_join_spreads"], current.value("upscale_join_spreads", false))
+        : current.value("upscale_join_spreads", false);
+
+    if (upscale_split_spreads && upscale_join_spreads) {
+        if (raw.contains("upscale_join_spreads") && !raw.contains("upscale_split_spreads")) {
+            upscale_split_spreads = false;
+        } else {
+            upscale_join_spreads = false;
+        }
+    }
+
+    const int upscale_target_volume_mb = (raw.contains("upscale_target_volume_mb") && !raw["upscale_target_volume_mb"].is_null())
+        ? clamp_int(raw["upscale_target_volume_mb"], 0, 100000, current.value("upscale_target_volume_mb", 0))
+        : std::clamp(current.value("upscale_target_volume_mb", 0), 0, 100000);
+
     return {
         {"active_provider", active_provider},
         {"provider", active_provider},
@@ -1400,6 +1527,23 @@ json SettingsManager::sanitize_and_merge(const json& raw, const json& base) cons
         {"default_line_height", default_line_height},
         {"default_align", default_align},
         {"all_caps", all_caps},
+        {"upscale_mode", upscale_mode},
+        {"upscale_preset", upscale_preset},
+        {"upscale_model_routing", upscale_model_routing},
+        {"upscale_bw_model", upscale_bw_model},
+        {"upscale_color_model", upscale_color_model},
+        {"upscale_smart_skip", upscale_smart_skip},
+        {"upscale_format", upscale_format},
+        {"upscale_quality", upscale_quality},
+        {"upscale_auto_grayscale", upscale_auto_grayscale},
+        {"upscale_zero_chroma", upscale_zero_chroma},
+        {"upscale_tile_size", upscale_tile_size},
+        {"upscale_auto_levels", upscale_auto_levels},
+        {"upscale_demoire", upscale_demoire},
+        {"upscale_auto_crop", upscale_auto_crop},
+        {"upscale_split_spreads", upscale_split_spreads},
+        {"upscale_join_spreads", upscale_join_spreads},
+        {"upscale_target_volume_mb", upscale_target_volume_mb},
     };
 }
 
@@ -1430,7 +1574,11 @@ json SettingsManager::load(bool force_reload) {
         } else {
             cache_ = defaults;
         }
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "[Vellum][Settings] Failed to parse settings.json, resetting to defaults: %s\n", ex.what());
+        cache_ = defaults;
     } catch (...) {
+        std::fprintf(stderr, "[Vellum][Settings] Unknown error parsing settings.json, resetting to defaults.\n");
         cache_ = defaults;
     }
 
@@ -1466,7 +1614,11 @@ json SettingsManager::update(const json& patch) {
                     } else {
                         current = defaults;
                     }
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "[Vellum][Settings] Failed to parse settings.json during update: %s\n", ex.what());
+                    current = defaults;
                 } catch (...) {
+                    std::fprintf(stderr, "[Vellum][Settings] Unknown error parsing settings.json during update.\n");
                     current = defaults;
                 }
             } else {

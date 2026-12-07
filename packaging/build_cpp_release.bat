@@ -2,7 +2,7 @@
 setlocal EnableExtensions EnableDelayedExpansion
 
 REM ============================================================================
-REM Vellum v3.1.0 Studio Core - Dual-Core C++17 Release Builder (CUDA + DirectML)
+REM Vellum v3.2.0 Studio Core - Dual-Core C++17 Release Builder (CUDA + DirectML)
 REM
 REM Usage:
 REM   packaging\build_cpp_release.bat [AUTO|DUAL|CUDA|DML]
@@ -11,7 +11,7 @@ REM   AUTO / DUAL : Builds BOTH CUDA core (Vellum_Runtime\Vellum_Core.exe)
 REM                 AND lightweight DirectML core (Vellum_Runtime\dml\Vellum_Core_DML.exe)
 REM                 sharing Vellum_Runtime\frontend\dist and Vellum_Runtime\fonts,
 REM                 plus root Dual-Core Vellum.exe launcher.
-REM                 -> release\Vellum-v3.1.0-Windows-x64-Universal.zip
+REM                 -> release\Vellum-v3.2.0-Windows-x64-Universal.zip
 REM   CUDA        : Builds CUDA core only
 REM   DML         : Builds DirectML core only
 REM ============================================================================
@@ -64,13 +64,13 @@ set "CPP_DIR=%ROOT_DIR%\backend-cpp"
 set "STAGE_DIR=%ROOT_DIR%\Vellum_Runtime"
 set "ROOT_LAUNCHER=%ROOT_DIR%\Vellum.exe"
 set "RELEASE_DIR=%ROOT_DIR%\release"
-set "ZIP_NAME=Vellum-v3.1.0-Windows-x64-Universal.zip"
-if /I "%VARIANT_ARG%"=="CUDA" set "ZIP_NAME=Vellum-v3.1.0-Windows-x64-CUDA.zip"
-if /I "%VARIANT_ARG%"=="DML" set "ZIP_NAME=Vellum-v3.1.0-Windows-x64-DirectML.zip"
+set "ZIP_NAME=Vellum-v3.2.0-Windows-x64-Universal.zip"
+if /I "%VARIANT_ARG%"=="CUDA" set "ZIP_NAME=Vellum-v3.2.0-Windows-x64-CUDA.zip"
+if /I "%VARIANT_ARG%"=="DML" set "ZIP_NAME=Vellum-v3.2.0-Windows-x64-DirectML.zip"
 set "ZIP_PATH=%RELEASE_DIR%\%ZIP_NAME%"
 
 echo ============================================================================
-echo   Vellum v3.1.0 Studio Core - Dual-Core Release Builder
+echo   Vellum v3.2.0 Studio Core - Dual-Core Release Builder
 echo ============================================================================
 echo   Project Root    : %ROOT_DIR%
 echo   Target Mode     : %VARIANT_ARG% (CUDA=%BUILD_CUDA%, DirectML=%BUILD_DML%)
@@ -283,7 +283,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
 
 echo.
 echo ============================================================================
-echo   [SUCCESS] Vellum v3.1.0 Studio Core Dual-Core Release Build Complete.
+echo   [SUCCESS] Vellum v3.2.0 Studio Core Dual-Core Release Build Complete.
 echo ============================================================================
 endlocal
 exit /b 0

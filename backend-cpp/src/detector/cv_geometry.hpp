@@ -87,4 +87,14 @@ void assignSpeakerClusters(
     std::vector<BubbleDetection>& detections,
     const std::vector<PanelDetection>& panels);
 
+/// Split conjoined concave container bubbles (figure-8 / double bubbles) into independent
+/// `BubbleDetection` objects and prune empty bleeding lobes on single-cluster concave bubbles.
+/// Normal convex bubbles (`solidity >= 0.86` with no internal dark ink wall) are left untouched.
+void splitAndPruneConcaveBubbles(
+    std::vector<BubbleDetection>& detections,
+    const uint8_t* rgb_data,
+    int page_w,
+    int page_h,
+    const std::vector<BBox>& ctd_text_boxes = {});
+
 }  // namespace vellum::detector

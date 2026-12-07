@@ -27,11 +27,11 @@ if errorlevel 1 (
 :: Locate compiled native C++17 backend binary
 set "BACKEND_EXE="
 set "BACKEND_DIR="
-if exist "%ROOT_DIR%\Vellum\Vellum.exe" (
-    set "BACKEND_EXE=%ROOT_DIR%\Vellum\Vellum.exe"
-    set "BACKEND_DIR=%ROOT_DIR%\Vellum"
-) else if exist "%ROOT_DIR%\backend-cpp\build\Release\Vellum.exe" (
-    set "BACKEND_EXE=%ROOT_DIR%\backend-cpp\build\Release\Vellum.exe"
+if exist "%ROOT_DIR%\Vellum_Runtime\Vellum_Core.exe" (
+    set "BACKEND_EXE=%ROOT_DIR%\Vellum_Runtime\Vellum_Core.exe"
+    set "BACKEND_DIR=%ROOT_DIR%\Vellum_Runtime"
+) else if exist "%ROOT_DIR%\backend-cpp\build\Release\Vellum_Core.exe" (
+    set "BACKEND_EXE=%ROOT_DIR%\backend-cpp\build\Release\Vellum_Core.exe"
     set "BACKEND_DIR=%ROOT_DIR%\backend-cpp\build\Release"
 )
 

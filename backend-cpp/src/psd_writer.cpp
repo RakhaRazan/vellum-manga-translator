@@ -1,9 +1,11 @@
 #include "psd_writer.hpp"
+#include "utils.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -1225,7 +1227,8 @@ void write_psd_file(
     const std::vector<PsdLayer>& layers,
     const std::vector<uint8_t>& composite_rgb_or_rgba) {
     const auto bytes = write_psd_bytes(options, layers, composite_rgb_or_rgba);
-    std::ofstream ofs(utf8_path, std::ios::binary | std::ios::trunc);
+    const std::filesystem::path fs_path(mangaflow::util::utf8_to_wide(utf8_path));
+    std::ofstream ofs(fs_path, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) {
         throw PsdWriteError("Failed to open output PSD file for writing: " + utf8_path);
     }

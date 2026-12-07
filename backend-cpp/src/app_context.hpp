@@ -14,6 +14,7 @@
 #include "pipeline/model_manager.hpp"
 #include "pipeline/ocr.hpp"
 #include "pipeline/translator.hpp"
+#include "pipeline/upscaler.hpp"
 #include "settings_manager.hpp"
 
 #include <array>
@@ -21,14 +22,18 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -44,7 +49,7 @@ constexpr int kWindowWidth = 1440;
 constexpr int kWindowHeight = 900;
 constexpr int kWindowMinWidth = 1024;
 constexpr int kWindowMinHeight = 680;
-constexpr const char* kAppVersion = "3.0.0";
+constexpr const char* kAppVersion = "3.2.0";
 
 struct TranslateBlockItemInput {
     std::string id;
@@ -106,6 +111,7 @@ struct AppContext {
     vellum::detector::BackendType detector_v2_backend = vellum::detector::BackendType::Auto;
     std::unique_ptr<pipeline::OcrEngine> ocr_engine;
     std::unique_ptr<pipeline::LamaInpainter> inpainter;
+    std::unique_ptr<pipeline::ImageUpscaler> upscaler;
     std::shared_ptr<pipeline::math_nlp::PHashLruCache> preflight_phash_cache =
         std::make_shared<pipeline::math_nlp::PHashLruCache>(2048);
     std::atomic<void*> main_hwnd{nullptr};
@@ -117,6 +123,48 @@ struct AppContext {
     std::unordered_map<std::string, ExportSessionState> export_sessions;
     std::unordered_map<std::string, CompletedExportState> completed_exports;
 
+    // Background Zero-Cache Streaming Archive Upscaler Jobs
+    struct UpscaleArchiveJob {
+        std::string id;
+        std::mutex state_mutex;
+        std::condition_variable pause_cv;
+        std::string status = "running";  // "running" | "paused" | "done" | "cancelled" | "error"
+        int current_page = 0;
+        int total_pages = 0;
+        int skipped_pages = 0;
+        int bw_pages = 0;
+        int color_pages = 0;
+        std::string output_path;
+        std::string actual_format = "jpeg";
+        uint64_t output_bytes = 0;
+        double elapsed_ms = 0.0;
+        std::string error;
+        std::atomic<bool> pause_requested{false};
+        std::atomic<bool> cancel_requested{false};
+        std::thread worker;
+    };
+    std::mutex upscale_jobs_mutex;
+    std::unordered_map<std::string, std::shared_ptr<UpscaleArchiveJob>> upscale_jobs;
+
+    void cancel_and_join_upscale_jobs() {
+        std::vector<std::shared_ptr<UpscaleArchiveJob>> jobs;
+        {
+            std::lock_guard<std::mutex> lock(upscale_jobs_mutex);
+            for (auto& kv : upscale_jobs) {
+                jobs.push_back(kv.second);
+            }
+        }
+        for (auto& j : jobs) {
+            if (!j) continue;
+            j->cancel_requested.store(true);
+            j->pause_requested.store(false);
+            j->pause_cv.notify_all();
+            if (j->worker.joinable()) {
+                j->worker.join();
+            }
+        }
+    }
+
     // Live per-stage progress reporting for UI polling (`GET /api/pipeline/status`)
     std::mutex progress_mutex;
     bool stage_active = false;
@@ -126,6 +174,7 @@ struct AppContext {
     int active_total_stages = 4;
 
     void set_live_stage(const std::string& stage, const std::string& detail, int idx, int total) {
+        touch_pipeline_activity();
         std::lock_guard<std::mutex> lock(progress_mutex);
         stage_active = true;
         active_stage = stage;
@@ -135,6 +184,7 @@ struct AppContext {
     }
 
     void clear_live_stage() {
+        touch_pipeline_activity();
         std::lock_guard<std::mutex> lock(progress_mutex);
         stage_active = false;
         active_stage.clear();
@@ -142,7 +192,10 @@ struct AppContext {
         active_stage_index = 0;
     }
 
-    // Batch Session Keep-Alive & Deferred Idle VRAM Unload Watchdog
+    // Batch Session Keep-Alive & Automatic Idle VRAM Watchdog (30s poll, 180s idle timeout)
+    static constexpr int64_t kIdleVramTimeoutMs = 180000LL;
+    std::atomic<int64_t> last_pipeline_activity_epoch_ms{0};
+    std::atomic<int> active_pipeline_jobs{0};
     std::mutex unload_timer_mutex;
     std::condition_variable unload_timer_cv;
     uint64_t unload_generation = 0;
@@ -151,11 +204,36 @@ struct AppContext {
     std::chrono::steady_clock::time_point idle_unload_deadline{};
     std::thread unload_watchdog_thread;
 
+    static int64_t now_epoch_ms() noexcept {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    void touch_pipeline_activity() noexcept {
+        last_pipeline_activity_epoch_ms.store(now_epoch_ms(), std::memory_order_release);
+    }
+
+    struct ScopedPipelineJob {
+        AppContext& ctx;
+        explicit ScopedPipelineJob(AppContext& c) noexcept : ctx(c) {
+            ctx.active_pipeline_jobs.fetch_add(1, std::memory_order_acq_rel);
+            ctx.touch_pipeline_activity();
+        }
+        ~ScopedPipelineJob() {
+            ctx.touch_pipeline_activity();
+            ctx.active_pipeline_jobs.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        ScopedPipelineJob(const ScopedPipelineJob&) = delete;
+        ScopedPipelineJob& operator=(const ScopedPipelineJob&) = delete;
+    };
+
     void unload_all_sessions_unlocked() {
         if (detector) detector->unload();
         if (detector_v2) detector_v2->unload();
         if (ocr_engine) ocr_engine->unload();
         if (inpainter) inpainter->unload();
+        if (upscaler) upscaler->unload_all();
         pipeline::ModelManager::trim_process_heap();
     }
 
@@ -185,28 +263,268 @@ struct AppContext {
         unload_watchdog_thread = std::thread([this]() {
             std::unique_lock<std::mutex> lock(unload_timer_mutex);
             while (!watchdog_stop) {
-                if (!idle_unload_pending) {
-                    unload_timer_cv.wait(lock, [this]() {
-                        return watchdog_stop || idle_unload_pending;
-                    });
+                if (idle_unload_pending) {
+                    const uint64_t gen = unload_generation;
+                    const auto deadline = idle_unload_deadline;
+                    if (unload_timer_cv.wait_until(lock, deadline, [this, gen]() {
+                            return watchdog_stop || !idle_unload_pending || unload_generation != gen;
+                        })) {
+                        continue;
+                    }
+                    idle_unload_pending = false;
+                    if (active_pipeline_jobs.load(std::memory_order_acquire) == 0) {
+                        last_pipeline_activity_epoch_ms.store(0, std::memory_order_release);
+                        lock.unlock();
+                        unload_all_sessions();
+                        lock.lock();
+                    }
                     continue;
                 }
-                const uint64_t gen = unload_generation;
-                const auto deadline = idle_unload_deadline;
-                if (unload_timer_cv.wait_until(lock, deadline, [this, gen]() {
-                        return watchdog_stop || !idle_unload_pending || unload_generation != gen;
-                    })) {
+
+                // Periodic 30s idle VRAM check
+                unload_timer_cv.wait_for(lock, std::chrono::seconds(30), [this]() {
+                    return watchdog_stop || idle_unload_pending;
+                });
+                if (watchdog_stop || idle_unload_pending) {
                     continue;
                 }
-                idle_unload_pending = false;
-                lock.unlock();
-                unload_all_sessions();
-                lock.lock();
+                const int64_t last_ms = last_pipeline_activity_epoch_ms.load(std::memory_order_acquire);
+                if (last_ms > 0 &&
+                    active_pipeline_jobs.load(std::memory_order_acquire) == 0 &&
+                    (now_epoch_ms() - last_ms) >= kIdleVramTimeoutMs) {
+                    last_pipeline_activity_epoch_ms.store(0, std::memory_order_release);
+                    lock.unlock();
+                    unload_all_sessions();
+                    lock.lock();
+                }
             }
         });
     }
 
+    // Tiny 3-entry LRU in-memory RGB cache shared across Detect -> OCR -> Inpaint
+    struct CachedRgbPage {
+        std::string key;
+        int width = 0;
+        int height = 0;
+        std::vector<uint8_t> rgb;
+    };
+    static constexpr size_t kMaxCachedRgbPages = 3;
+    std::mutex rgb_cache_mutex;
+    std::vector<CachedRgbPage> rgb_cache_lru;
+
+    static std::string make_rgb_cache_key(const std::string& tag, const void* data, size_t size) {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(size);
+        auto mix_range = [&](size_t start, size_t len) {
+            const size_t end = std::min(size, start + len);
+            for (size_t i = start; i < end; ++i) {
+                h ^= static_cast<uint64_t>(bytes[i]);
+                h *= 1099511628211ULL;
+            }
+        };
+        if (bytes && size > 0) {
+            mix_range(0, 1024);
+            if (size > 2048) mix_range(size / 2, 1024);
+            if (size > 1024) mix_range(size - 1024, 1024);
+        }
+        return tag + "|" + std::to_string(size) + "|" + std::to_string(h);
+    }
+
+    bool get_cached_rgb(const std::string& key, std::vector<uint8_t>& out_rgb, int& out_w, int& out_h) {
+        std::lock_guard<std::mutex> lock(rgb_cache_mutex);
+        for (size_t i = 0; i < rgb_cache_lru.size(); ++i) {
+            if (rgb_cache_lru[i].key == key) {
+                if (i + 1 < rgb_cache_lru.size()) {
+                    CachedRgbPage hit = std::move(rgb_cache_lru[i]);
+                    rgb_cache_lru.erase(rgb_cache_lru.begin() + static_cast<std::ptrdiff_t>(i));
+                    rgb_cache_lru.push_back(std::move(hit));
+                }
+                const auto& back = rgb_cache_lru.back();
+                out_rgb = back.rgb;
+                out_w = back.width;
+                out_h = back.height;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void put_cached_rgb(const std::string& key, const uint8_t* rgb, int w, int h) {
+        if (!rgb || w <= 0 || h <= 0) return;
+        const size_t byte_len = static_cast<size_t>(w) * static_cast<size_t>(h) * 3ULL;
+        std::lock_guard<std::mutex> lock(rgb_cache_mutex);
+        for (size_t i = 0; i < rgb_cache_lru.size(); ++i) {
+            if (rgb_cache_lru[i].key == key) {
+                rgb_cache_lru.erase(rgb_cache_lru.begin() + static_cast<std::ptrdiff_t>(i));
+                break;
+            }
+        }
+        while (rgb_cache_lru.size() >= kMaxCachedRgbPages) {
+            rgb_cache_lru.erase(rgb_cache_lru.begin());
+        }
+        CachedRgbPage entry;
+        entry.key = key;
+        entry.width = w;
+        entry.height = h;
+        entry.rgb.assign(rgb, rgb + byte_len);
+        rgb_cache_lru.push_back(std::move(entry));
+    }
+
+    void clear_rgb_cache() {
+        std::lock_guard<std::mutex> lock(rgb_cache_mutex);
+        rgb_cache_lru.clear();
+        rgb_cache_lru.shrink_to_fit();
+    }
+
+    // Dedicated Single-Thread Async PNG Cache Writer (bounded queue MAX_PENDING = 4)
+    struct AsyncPngJob {
+        std::string image_id;
+        fs::path target_path;
+        int width = 0;
+        int height = 0;
+        std::vector<uint8_t> rgb;
+    };
+    static constexpr size_t kMaxAsyncPngPending = 4;
+    std::mutex async_png_mutex;
+    std::condition_variable async_png_cv;
+    std::deque<AsyncPngJob> async_png_queue;
+    std::unordered_set<std::string> async_png_pending_ids;
+    bool async_png_stop = false;
+    bool async_png_started = false;
+    std::thread async_png_thread;
+
+    static std::string normalize_pending_image_id(const std::string& raw_ref) {
+        std::string s = raw_ref;
+        const size_t qpos = s.find('?');
+        if (qpos != std::string::npos) s.resize(qpos);
+        const size_t slash = s.find_last_of("/\\");
+        if (slash != std::string::npos) s = s.substr(slash + 1);
+        const size_t dot = s.find_last_of('.');
+        if (dot != std::string::npos) s.resize(dot);
+        return s;
+    }
+
+    void ensure_async_png_writer_started_locked() {
+        if (async_png_started) return;
+        async_png_started = true;
+        async_png_stop = false;
+        async_png_thread = std::thread([this]() {
+            while (true) {
+                AsyncPngJob job;
+                {
+                    std::unique_lock<std::mutex> lock(async_png_mutex);
+                    async_png_cv.wait(lock, [this]() {
+                        return async_png_stop || !async_png_queue.empty();
+                    });
+                    if (async_png_queue.empty()) {
+                        if (async_png_stop) break;
+                        continue;
+                    }
+                    job = std::move(async_png_queue.front());
+                    async_png_queue.pop_front();
+                }
+                async_png_cv.notify_all();
+
+                try {
+                    const auto png_bytes = pipeline::LamaInpainter::encode_rgb_png(
+                        job.rgb, job.width, job.height);
+                    std::error_code ec;
+                    fs::create_directories(job.target_path.parent_path(), ec);
+                    fs::path tmp_path = job.target_path;
+                    tmp_path += L".tmp";
+                    {
+                        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+                        if (ofs) {
+                            ofs.write(reinterpret_cast<const char*>(png_bytes.data()),
+                                      static_cast<std::streamsize>(png_bytes.size()));
+                            ofs.flush();
+                        }
+                    }
+                    fs::rename(tmp_path, job.target_path, ec);
+                    if (ec) {
+                        fs::remove(job.target_path, ec);
+                        ec.clear();
+                        fs::rename(tmp_path, job.target_path, ec);
+                    }
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "[Vellum][AsyncPngWriter] Write failed for %s: %s\n",
+                                 job.image_id.c_str(), ex.what());
+                } catch (...) {
+                    std::fprintf(stderr, "[Vellum][AsyncPngWriter] Unknown write error for %s\n",
+                                 job.image_id.c_str());
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(async_png_mutex);
+                    async_png_pending_ids.erase(job.image_id);
+                }
+                async_png_cv.notify_all();
+            }
+        });
+    }
+
+    std::pair<std::string, std::string> enqueue_async_png_to_cache(
+        std::vector<uint8_t> rgb,
+        int width,
+        int height,
+        const fs::path& cache_dir_override = {}) {
+        static std::atomic<uint64_t> s_async_img_seq{1};
+        const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+        const uint64_t seq = s_async_img_seq.fetch_add(1, std::memory_order_relaxed);
+        char id_buf[64];
+        std::snprintf(id_buf, sizeof(id_buf), "img_%010llx%06llx",
+                      static_cast<unsigned long long>(now_ns & 0xFFFFFFFFFFULL),
+                      static_cast<unsigned long long>(seq & 0xFFFFFFULL));
+        const std::string image_id(id_buf);
+        const fs::path dir = cache_dir_override.empty() ? (fs::path("cache") / "images") : cache_dir_override;
+        const fs::path target_path = dir / (image_id + ".png");
+
+        put_cached_rgb("cache:" + image_id, rgb.data(), width, height);
+
+        {
+            std::unique_lock<std::mutex> lock(async_png_mutex);
+            ensure_async_png_writer_started_locked();
+            async_png_cv.wait(lock, [this]() {
+                return async_png_stop || async_png_queue.size() < kMaxAsyncPngPending;
+            });
+            async_png_pending_ids.insert(image_id);
+            async_png_queue.push_back(AsyncPngJob{image_id, target_path, width, height, std::move(rgb)});
+        }
+        async_png_cv.notify_all();
+        return {image_id, "/api/cache/images/" + image_id + ".png"};
+    }
+
+    void wait_for_pending_image(const std::string& ref) {
+        const std::string norm_id = normalize_pending_image_id(ref);
+        if (norm_id.empty()) return;
+        std::unique_lock<std::mutex> lock(async_png_mutex);
+        if (async_png_pending_ids.find(norm_id) == async_png_pending_ids.end()) {
+            return;
+        }
+        async_png_cv.wait(lock, [this, &norm_id]() {
+            return async_png_pending_ids.find(norm_id) == async_png_pending_ids.end();
+        });
+    }
+
+    void stop_async_png_writer() {
+        {
+            std::lock_guard<std::mutex> lock(async_png_mutex);
+            if (!async_png_started) return;
+            async_png_stop = true;
+        }
+        async_png_cv.notify_all();
+        if (async_png_thread.joinable()) {
+            async_png_thread.join();
+        }
+        std::lock_guard<std::mutex> lock(async_png_mutex);
+        async_png_started = false;
+        async_png_stop = false;
+        async_png_pending_ids.clear();
+    }
+
     void stop_unload_watchdog() {
+        cancel_and_join_upscale_jobs();
+        stop_async_png_writer();
         {
             std::lock_guard<std::mutex> lock(unload_timer_mutex);
             watchdog_stop = true;
@@ -216,6 +534,7 @@ struct AppContext {
         if (unload_watchdog_thread.joinable()) {
             unload_watchdog_thread.join();
         }
+        clear_rgb_cache();
         unload_all_sessions();
     }
 };

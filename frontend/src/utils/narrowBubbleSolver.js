@@ -192,6 +192,51 @@ function getPolygonBounds(poly) {
   };
 }
 
+function polygonAreaAbs(poly) {
+  const n = poly ? poly.length : 0;
+  if (n < 3) return 0;
+  let s = 0;
+  for (let i = 0; i < n; i += 1) {
+    const [ax, ay] = poly[i];
+    const [bx, by] = poly[(i + 1) % n];
+    s += ax * by - bx * ay;
+  }
+  return Math.abs(s) * 0.5;
+}
+
+/**
+ * Compute polygon solidity = polygonArea / convexHullArea in [0, 1].
+ */
+export function computePolygonSolidity(poly) {
+  if (!Array.isArray(poly) || poly.length < 3) return 1.0;
+  const polyArea = polygonAreaAbs(poly);
+  if (polyArea <= EPS) return 1.0;
+
+  const pts = poly.slice().sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+
+  const lower = [];
+  for (let i = 0; i < pts.length; i += 1) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], pts[i]) <= 0) {
+      lower.pop();
+    }
+    lower.push(pts[i]);
+  }
+  const upper = [];
+  for (let i = pts.length - 1; i >= 0; i -= 1) {
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], pts[i]) <= 0) {
+      upper.pop();
+    }
+    upper.push(pts[i]);
+  }
+  lower.pop();
+  upper.pop();
+  const hull = lower.concat(upper);
+  const hullArea = polygonAreaAbs(hull);
+  if (hullArea <= EPS) return 1.0;
+  return Math.min(1.0, polyArea / hullArea);
+}
+
 /**
  * Intersect a horizontal scanline at `y` with a closed polygon.
  * Returns the widest interior horizontal interval `[left, right]` (or null if none).
@@ -613,6 +658,7 @@ function buildLineString(segments, start, end) {
 function solveDPLayoutAtScale({
   segments,
   poly,
+  isConcave = false,
   boxW,
   boxH,
   pole = null,
@@ -638,7 +684,9 @@ function solveDPLayoutAtScale({
   }
 
   const pitch = fontSize * lineHeight;
-  const wallPad = Math.max(4, Math.min(10, boxW * 0.06), inset);
+  const wallPad = isConcave
+    ? Math.max(3, Math.min(7, boxW * 0.04))
+    : Math.max(4, Math.min(10, boxW * 0.06), inset);
   const padY = Math.max(4, Math.min(10, boxH * 0.05));
   const air = Math.max(0.75, Math.min(fontSize * 0.12, wallPad * 0.35));
 
@@ -674,8 +722,10 @@ function solveDPLayoutAtScale({
   const midChordWidth = midIv ? midIv[1] - midIv[0] : 0;
 
   // Vertical anchor rule: center at midY for normal oval/single-lobe bubbles;
-  // only shift toward Polylabel py when midY falls on a pinched waist.
-  const useMidAnchor = maxChordWidth > EPS && midChordWidth >= 0.72 * maxChordWidth;
+  // for concave polygons with a pinched empty waist (midChordWidth < 0.55 * maxChordWidth),
+  // anchor toward Polylabel py (unless multi-tier flow spans both pockets).
+  const waistThresh = isConcave ? 0.55 : 0.72;
+  const useMidAnchor = maxChordWidth > EPS && midChordWidth >= waistThresh * maxChordWidth;
   const anchorY = useMidAnchor
     ? midY
     : Math.max(innerTop, Math.min(innerBot, poleY));
@@ -734,18 +784,32 @@ function solveDPLayoutAtScale({
     let commonLeft = -Infinity;
     let commonRight = Infinity;
     let allValid = true;
+    let activeCenterX = lobeCenterX;
     for (let li = 0; li < L; li += 1) {
-      const b = samplePolygonBand(poly, boxW, boxH, startY + li * pitch, pitch, air, wallPad, lobeCenterX);
+      const b = samplePolygonBand(
+        poly,
+        boxW,
+        boxH,
+        startY + li * pitch,
+        pitch,
+        air,
+        wallPad,
+        isConcave ? activeCenterX : lobeCenterX
+      );
       bands[li] = b;
       if (!b.valid) {
         allValid = false;
       } else {
+        if (isConcave) {
+          activeCenterX = (b.left + b.right) * 0.5;
+        }
         if (b.left > commonLeft) commonLeft = b.left;
         if (b.right < commonRight) commonRight = b.right;
       }
     }
 
-    // Lock single vertical center axis inside the actual lobe
+    // Lock single vertical center axis for convex/oval bubbles;
+    // for concave/stepped polygons, let each band use its own true interior segment width.
     const hasCommonBand = allValid && commonRight > commonLeft + EPS;
     const commonAxisX = hasCommonBand ? (commonLeft + commonRight) * 0.5 : lobeCenterX;
     const { roomAxis: computedAxis, bandWidths } = computeRoomAxis(
@@ -755,19 +819,22 @@ function solveDPLayoutAtScale({
     );
     const roomAxis = hasCommonBand ? commonAxisX : computedAxis;
 
-    // Choose effective room width per band based on alignment, guaranteeing a safe
-    // minimum chord width >= max(28, boxW * 0.55) inside the bubble's safe interior so
-    // a pinched polygon vertex never collapses line width to near-zero.
-    const safeFloorW = Math.min(Math.max(1, boxW - 2 * wallPad), Math.max(28, boxW * 0.55));
     const strokeAndItalicReserve = Math.max(0, 2 * (Number(strokeWidth) || 0)) + 0.12 * fontSize;
-    const rawWidths =
-      align === 'center'
-        ? bandWidths
-        : bands.map((b) => b.width);
+    const rawWidths = isConcave
+      ? bands.map((b) => (b.valid ? b.width : 0))
+      : align === 'center'
+      ? bandWidths
+      : bands.map((b) => b.width);
+
+    // For normal convex bubbles, guard against pinched vertices collapsing width.
+    // For concave polygons (solidity < 0.86), NEVER inflate width past the true interior segment!
+    const safeFloorW = isConcave
+      ? 0
+      : Math.min(Math.max(1, boxW - 2 * wallPad), Math.max(28, boxW * 0.55));
     const effectiveWidths = rawWidths.map((w, idx) => {
       if (!bands[idx]?.valid) return 0;
-      const reserved = w - strokeAndItalicReserve;
-      return Math.max(Math.min(w, safeFloorW), reserved);
+      const reserved = Math.max(0, w - strokeAndItalicReserve);
+      return isConcave ? reserved : Math.max(Math.min(w, safeFloorW), reserved);
     });
 
     // DP state: dp[lineIdx][segEnd][hRun] where hRun in {0, 1, 2}
@@ -897,7 +964,10 @@ function solveDPLayoutAtScale({
       let x;
       if (align === 'center') {
         const half = Math.max(0, renderWidth * 0.5);
-        const idealX = roomAxis - half;
+        const targetCenter = isConcave && chordWidth > EPS
+          ? (b.left + b.right) * 0.5
+          : roomAxis;
+        const idealX = targetCenter - half;
         x = chordWidth > EPS
           ? Math.max(b.left, Math.min(b.right - renderWidth, idealX))
           : Math.max(wallPad, (boxW - renderWidth) * 0.5);
@@ -1092,6 +1162,8 @@ export function solveNarrowBubbleLayout({
   if (!poly) {
     poly = makeInscribedEllipsePolygon(boxW, boxH);
   }
+  const solidity = isPolygonRoom ? computePolygonSolidity(poly) : 1.0;
+  const isConcave = isPolygonRoom && solidity < 0.86;
   const pole = polylabel(poly, 1.0);
 
   const targetFontSize = Math.max(8, Number(baseFontSize) || 18);
@@ -1178,6 +1250,7 @@ export function solveNarrowBubbleLayout({
     return solveDPLayoutAtScale({
       segments: segs,
       poly,
+      isConcave,
       boxW,
       boxH,
       pole,
@@ -1301,30 +1374,65 @@ export function solveNarrowBubbleLayout({
   }
 
   // Hard invariant guard: NEVER return an unwrapped single line (or any line) whose
-  // rendered width exceeds availableWidth. If DP still overflowed, greedily wrap words
-  // (hyphenating/breaking long words >= 6 chars) and scale fontSize down cleanly until
-  // maxLineWidth <= availableWidth AND totalHeight <= availableHeight.
-  const maxAvailW = Math.max(28, boxW - 2 * Math.max(4, Math.min(10, boxW * 0.06), baseInset * 0.5) - Math.max(0, 2 * strokePad));
+  // rendered width exceeds its true interior segment width. If DP still overflowed,
+  // greedily wrap words (hyphenating/breaking long words >= 6 chars) and scale fontSize
+  // down cleanly to hardMinFont = 6 until every line fits strictly inside its true segment.
+  const wallPadGuard = isConcave
+    ? Math.max(3, Math.min(7, boxW * 0.04))
+    : Math.max(4, Math.min(10, boxW * 0.06), baseInset * 0.5);
+  const maxAvailW = Math.max(16, boxW - 2 * wallPadGuard - Math.max(0, 2 * strokePad));
   const maxAvailH = Math.max(12, boxH - 2 * Math.max(4, Math.min(10, boxH * 0.05)));
   const hasHorizOverflow =
     !chosen ||
     !Array.isArray(chosen.lines) ||
     chosen.lines.length === 0 ||
-    chosen.lines.some((l) => (l.measuredWidth || 0) > maxAvailW + 0.5);
+    chosen.lines.some((l) => {
+      const segW = Math.max(0, (l.bandRight ?? boxW) - (l.bandLeft ?? 0));
+      const limitW = isConcave && segW > EPS ? segW : maxAvailW;
+      return (l.measuredWidth || 0) > limitW + 0.5;
+    });
 
   if (hasHorizOverflow && !lockFontSize) {
     const greedyWrap = (fs) => {
       const meas = createFontMeasurer(fs, fontFamily, fontStyle, measureText);
+      const linePitch = fs * resolvedLineHeight;
+      const padYGuard = Math.max(4, Math.min(10, boxH * 0.05));
+      const airGuard = Math.max(0.75, Math.min(fs * 0.12, wallPadGuard * 0.35));
+
+      const getBandAt = (idx, totalEst) => {
+        const y0 = Math.max(padYGuard, (boxH - totalEst * linePitch) * 0.5) + idx * linePitch;
+        if (isConcave) {
+          const b = samplePolygonBand(poly, boxW, boxH, y0, linePitch, airGuard, wallPadGuard, pole.x);
+          if (b.valid && b.width > EPS) return b;
+        }
+        return {
+          left: wallPadGuard,
+          right: Math.max(wallPadGuard + 1, boxW - wallPadGuard),
+          width: maxAvailW,
+          valid: true,
+          top: y0,
+          bottom: y0 + linePitch,
+        };
+      };
+
       const rawParas = cleanText.split('\n');
       const wrapped = [];
+      const lineBands = [];
+      let estLines = Math.max(1, Math.ceil((meas(cleanText) / Math.max(20, maxAvailW * 0.6))));
+      const getLimit = (lineIdx) => {
+        const b = getBandAt(lineIdx, estLines);
+        return Math.max(12, b.width - Math.max(0, 2 * strokePad));
+      };
+
       for (let p = 0; p < rawParas.length; p += 1) {
         const words = rawParas[p].trim().split(/\s+/).filter(Boolean);
         if (words.length === 0) continue;
         let cur = '';
         for (let wi = 0; wi < words.length; wi += 1) {
+          const limitW = getLimit(wrapped.length);
           const word = words[wi];
           const cand = cur ? `${cur} ${word}` : word;
-          if (meas(cand) <= maxAvailW) {
+          if (meas(cand) <= limitW) {
             cur = cand;
             continue;
           }
@@ -1332,17 +1440,17 @@ export function solveNarrowBubbleLayout({
             wrapped.push(cur);
             cur = '';
           }
-          if (meas(word) <= maxAvailW) {
+          const nextLimit = getLimit(wrapped.length);
+          if (meas(word) <= nextLimit) {
             cur = word;
           } else {
-            // Hyphenate or character-break long words >= 6 chars so no line overflows
             const parts = word.length >= HYPHENATION_MIN_WORD_LEN ? hyphenateLatinWord(word) : [word];
             let chunk = '';
             if (parts.length > 1) {
               for (let pi = 0; pi < parts.length; pi += 1) {
                 const isLastPart = pi === parts.length - 1;
                 const testChunk = chunk + parts[pi] + (isLastPart ? '' : '-');
-                if (chunk && meas(testChunk) > maxAvailW) {
+                if (chunk && meas(testChunk) > getLimit(wrapped.length)) {
                   wrapped.push(`${chunk}-`);
                   chunk = parts[pi];
                 } else {
@@ -1353,7 +1461,7 @@ export function solveNarrowBubbleLayout({
             } else {
               for (let ci = 0; ci < word.length; ci += 1) {
                 const next = chunk + word[ci];
-                if (chunk && meas(next) > maxAvailW) {
+                if (chunk && meas(next) > getLimit(wrapped.length)) {
                   wrapped.push(chunk);
                   chunk = word[ci];
                 } else {
@@ -1366,17 +1474,33 @@ export function solveNarrowBubbleLayout({
         }
         if (cur) wrapped.push(cur);
       }
-      const linePitch = fs * resolvedLineHeight;
-      let maxW = 0;
+
+      let anyLineOverflow = false;
+      const startY = Math.max(padYGuard, (boxH - wrapped.length * linePitch) * 0.5);
       for (let i = 0; i < wrapped.length; i += 1) {
+        const y0 = startY + i * linePitch;
+        const b = isConcave
+          ? samplePolygonBand(poly, boxW, boxH, y0, linePitch, airGuard, wallPadGuard, pole.x)
+          : {
+              left: wallPadGuard,
+              right: Math.max(wallPadGuard + 1, boxW - wallPadGuard),
+              width: maxAvailW,
+              valid: true,
+              top: y0,
+              bottom: y0 + linePitch,
+            };
+        lineBands.push(b);
         const w = meas(wrapped[i]);
-        if (w > maxW) maxW = w;
+        if (!b.valid || w > b.width + 0.5) {
+          anyLineOverflow = true;
+        }
       }
       return {
         fs,
         pitch: linePitch,
         wrapped,
-        maxW,
+        lineBands,
+        anyLineOverflow,
         totalH: wrapped.length * linePitch,
         meas,
       };
@@ -1384,37 +1508,40 @@ export function solveNarrowBubbleLayout({
 
     let fs = Math.max(6, Math.min(targetFontSize, chosen?.fontSize || targetFontSize));
     let bestWrap = greedyWrap(fs);
-    while (fs > 6 && (bestWrap.maxW > maxAvailW + 0.5 || bestWrap.totalH > maxAvailH + 0.5)) {
-      fs = Math.max(6, Math.round((fs * 0.9) * 10) / 10);
+    while (fs > 6 && (bestWrap.anyLineOverflow || bestWrap.totalH > maxAvailH + 0.5)) {
+      fs = Math.max(6, Math.round(fs * 0.9 * 10) / 10);
       bestWrap = greedyWrap(fs);
     }
 
     const totalH = bestWrap.totalH;
     const startY = Math.max(4, (boxH - totalH) * 0.5);
     const axisX = boxW * 0.5;
-    const leftEdge = Math.max(4, (boxW - maxAvailW) * 0.5);
-    const rightEdge = leftEdge + maxAvailW;
     chosen = {
-      overflow: bestWrap.maxW > maxAvailW + 0.5 || bestWrap.totalH > maxAvailH + 0.5,
+      overflow: bestWrap.anyLineOverflow || bestWrap.totalH > maxAvailH + 0.5,
       cost: 0,
       fontSize: bestWrap.fs,
       pitch: bestWrap.pitch,
       roomAxis: axisX,
       lines: bestWrap.wrapped.map((lineText, idx) => {
+        const b = bestWrap.lineBands[idx];
+        const leftEdge = b.valid ? b.left : wallPadGuard;
+        const rightEdge = b.valid ? b.right : Math.max(wallPadGuard + 1, boxW - wallPadGuard);
+        const segW = Math.max(1, rightEdge - leftEdge);
         const mw = bestWrap.meas(lineText);
-        const rw = Math.max(1, Math.min(maxAvailW, mw));
+        const rw = Math.max(1, Math.min(segW, mw));
+        const segCenter = (leftEdge + rightEdge) * 0.5;
         const lx =
           align === 'left'
             ? leftEdge
             : align === 'right'
             ? Math.max(leftEdge, rightEdge - rw)
-            : Math.max(leftEdge, axisX - rw * 0.5);
+            : Math.max(leftEdge, Math.min(rightEdge - rw, (isConcave ? segCenter : axisX) - rw * 0.5));
         return {
           text: lineText,
           x: lx,
           y: startY + idx * bestWrap.pitch,
           width: rw,
-          roomWidth: maxAvailW,
+          roomWidth: segW,
           measuredWidth: mw,
           bandLeft: leftEdge,
           bandRight: rightEdge,

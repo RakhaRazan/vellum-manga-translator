@@ -10,6 +10,11 @@ import {
   resolvePageImageFile,
   formatBatchExportFilename,
   fetchWithRetry,
+  runStageUpscale,
+  startUpscaleArchiveJob,
+  getUpscaleJobStatus,
+  controlUpscaleJob,
+  unloadPipelineStage,
 } from '../utils/pipelineApi.js';
 
 /**
@@ -60,6 +65,7 @@ export function useBatchProcessor({
   const [isPaused, setIsPaused] = useState(false);
   const batchPausedRef = useRef(false);
   const resumeResolversRef = useRef([]);
+  const activeUpscaleJobIdRef = useRef(null);
 
   const flushResumeWaiters = useCallback(() => {
     if (resumeResolversRef.current.length === 0) return;
@@ -111,6 +117,9 @@ export function useBatchProcessor({
     if (!batchPausedRef.current) {
       batchPausedRef.current = true;
       setIsPaused(true);
+      if (activeUpscaleJobIdRef.current) {
+        controlUpscaleJob(activeUpscaleJobIdRef.current, 'pause', { apiBaseUrl }).catch(() => {});
+      }
       fetch(`${apiBaseUrl}/api/system/taskbar-progress`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -120,6 +129,9 @@ export function useBatchProcessor({
       batchPausedRef.current = false;
       setIsPaused(false);
       flushResumeWaiters();
+      if (activeUpscaleJobIdRef.current) {
+        controlUpscaleJob(activeUpscaleJobIdRef.current, 'resume', { apiBaseUrl }).catch(() => {});
+      }
       fetch(`${apiBaseUrl}/api/system/taskbar-progress`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -287,6 +299,78 @@ export function useBatchProcessor({
       try {
         if (activeSignal?.aborted || isCancelled()) {
           throw new DOMException('Aborted', 'AbortError');
+        }
+        if (stage === 'upscale') {
+          const sourceRef =
+            currentPage.cleanedImageId ||
+            currentPage.cleanedImage ||
+            currentPage.originalImageId ||
+            currentPage.originalUrl;
+          if (!sourceRef) {
+            throw new Error(`No cached image available to upscale for ${currentPage.name}`);
+          }
+          const pageOverride = currentPage.upscaleOverride || 'auto';
+          const effectiveRouting =
+            pageOverride === 'force_bw' || pageOverride === 'force_color'
+              ? pageOverride
+              : cfg.upscaleModelRouting || 'auto';
+          const ures = await runStageUpscale(
+            {
+              image_id: sourceRef,
+              preset: cfg.upscalePreset || 'commercial',
+              model_routing: effectiveRouting,
+              force_skip: pageOverride === 'skip',
+              bw_model: cfg.upscaleBwModel || 'upscale-bw-2x',
+              color_model: cfg.upscaleColorModel || 'upscale-color-2x',
+              smart_skip: cfg.upscaleSmartSkip !== false,
+              zero_chroma: cfg.upscaleZeroChroma !== false,
+              tile_size: Number(cfg.upscaleTileSize ?? 256),
+              auto_levels: Boolean(cfg.upscaleAutoLevels),
+              demoire: Boolean(cfg.upscaleDemoire),
+              auto_crop: Boolean(cfg.upscaleAutoCrop),
+            },
+            { apiBaseUrl, signal: activeSignal }
+          );
+          if (!ures?.skipped && ures?.url) {
+            const upscaledUrl = resolveBackendUrl(ures.url, apiBaseUrl);
+            const factor =
+              ures.orig_width > 0 ? ures.width / ures.orig_width : 1;
+            const preUrl =
+              currentPage.preUpscaleUrl ||
+              currentPage.cleanedImage ||
+              currentPage.originalUrl ||
+              null;
+            updatePage(pageId, {
+              preUpscaleUrl: preUrl,
+              upscaledCleanUrl: upscaledUrl,
+              upscaledWidth: ures.width,
+              upscaledHeight: ures.height,
+              upscaleFactor: factor,
+            });
+          }
+          const provRaw = String(ures?.provider || ures?.active_provider || '');
+          const provShort = provRaw.includes('CUDA')
+            ? 'CUDA'
+            : provRaw.includes('Dml')
+            ? 'DirectML'
+            : 'CPU';
+          const rawModel = String(ures?.model_used || '');
+          const friendlyModel = rawModel.includes('uniscale')
+            ? '4x UniScale'
+            : rawModel.includes('realesrgan')
+            ? 'RealESRGAN Anime 6B'
+            : rawModel === 'classic-lanczos3-usm'
+            ? 'Classic Lanczos3'
+            : rawModel || 'ONNX Upscaler';
+          const modelLabel = `${friendlyModel} (${provShort})`;
+          setPipelineProgress?.((prev) =>
+            prev && prev.stage === 'upscale' ? { ...prev, modelLabel } : prev
+          );
+          setPageStatus(pageId, prevStatus === 'idle' ? 'done' : prevStatus, {
+            activeStage: null,
+            error: null,
+          });
+          return { ok: true, skipped: Boolean(ures?.skipped), modelLabel };
         }
         if (stage === 'detect') {
           let imageFile = null;
@@ -798,9 +882,11 @@ export function useBatchProcessor({
       };
 
       const resolveBatchSchedulePlan = async () => {
-        const configured = useEditorStore.getState().pipelineConfig?.batchScheduleMode || 'auto';
+        const cfg = useEditorStore.getState().pipelineConfig || {};
+        const configured = cfg.batchScheduleMode || 'auto';
+        const execMode = String(cfg.executionMode || 'hybrid').toLowerCase();
         if (configured === 'stage-first') {
-          return { mode: 'stage-first', ahead: 3 };
+          return { mode: 'stage-first', ahead: 3, chunkSize: 50 };
         }
         const CLOUD_PROVIDERS = new Set([
           'openai',
@@ -809,8 +895,10 @@ export function useBatchProcessor({
           'deepseek',
           'openrouter',
         ]);
+        const LOCAL_LLM_PROVIDERS = new Set(['lmstudio', 'ollama']);
         let mode = configured === 'pipelined' ? 'pipelined' : 'pipelined';
         let ahead = 3;
+        let chunkSize = 50;
         try {
           const hwResp = await fetch(`${apiBaseUrl}/api/system/hardware`, { signal });
           if (hwResp.ok) {
@@ -818,7 +906,14 @@ export function useBatchProcessor({
             const freeVramMb = Number(hw?.free_vram_mb ?? 0);
             const ramLoadPct = Number(hw?.ram_load_pct ?? hw?.memory_load_percent ?? 0);
             if (configured === 'auto') {
-              if (activePid !== 'none' && !CLOUD_PROVIDERS.has(activePid) && freeVramMb < 1024) {
+              if (
+                execMode === 'force_gpu' &&
+                LOCAL_LLM_PROVIDERS.has(activePid) &&
+                freeVramMb < 2200
+              ) {
+                mode = 'stage-first';
+                chunkSize = 25;
+              } else if (activePid !== 'none' && !CLOUD_PROVIDERS.has(activePid) && freeVramMb < 1024) {
                 mode = 'stage-first';
               }
               if (ramLoadPct >= 85) {
@@ -829,7 +924,7 @@ export function useBatchProcessor({
         } catch {
           // Fall back to pipelined if hardware probe fails
         }
-        return { mode, ahead };
+        return { mode, ahead, chunkSize };
       };
 
       const unloadStageBestEffort = async (stage) => {
@@ -848,11 +943,12 @@ export function useBatchProcessor({
 
       try {
         if (isMultiPageBatch) {
-          const { mode: effectiveMode, ahead: batchAhead } = await resolveBatchSchedulePlan();
+          const { mode: effectiveMode, ahead: batchAhead, chunkSize: stageChunkSize } =
+            await resolveBatchSchedulePlan();
           if (signal.aborted) {
             aborted = true;
           } else if (effectiveMode === 'stage-first') {
-            const CHUNK_SIZE = 50;
+            const CHUNK_SIZE = stageChunkSize || 50;
             const orderedStages = ['detect', 'ocr', 'inpaint', 'translate'].filter((s) =>
               stagesToRun.includes(s)
             );
@@ -876,6 +972,136 @@ export function useBatchProcessor({
                   break;
                 }
                 const stage = orderedStages[sIdx];
+                if (stage === 'ocr' && !restrictedLayerIds) {
+                  // Cross-Page OCR Batching (groups of 3 pages -> POST /api/stage/ocr-batch)
+                  for (let cIdx = 0; cIdx < chunkIds.length; cIdx += 3) {
+                    await waitWhilePaused(signal);
+                    if (batchCancelRef.current || signal.aborted) {
+                      aborted = true;
+                      break;
+                    }
+                    const groupIds = chunkIds
+                      .slice(cIdx, cIdx + 3)
+                      .filter((pid) => !chunkFailed.has(pid));
+                    if (groupIds.length === 0) continue;
+
+                    setPipelineProgress({
+                      currentPageIndex: chunkStart + cIdx + 1,
+                      totalPages,
+                      stage,
+                      stageIndex: sIdx + 1,
+                      totalStages: orderedStages.length,
+                      startedAt,
+                    });
+
+                    // Try cross-page batch endpoint when >= 2 pages have cached image URLs
+                    const storeSnap = useEditorStore.getState();
+                    const batchPayloadPages = [];
+                    const batchPageIds = [];
+                    let canBatchGroup = groupIds.length >= 2;
+                    if (canBatchGroup) {
+                      for (const pid of groupIds) {
+                        const pg = storeSnap.pages.find((p) => p.id === pid);
+                        const url = pg?.originalUrl || '';
+                        const m = /\/api\/cache\/images\/([A-Za-z0-9_.-]+)/.exec(url);
+                        const blocks = (pg?.blocks || []).filter((b) => !b.ignored && b.bbox?.length === 4);
+                        if (!m || blocks.length === 0) {
+                          canBatchGroup = false;
+                          break;
+                        }
+                        batchPageIds.push(pid);
+                        batchPayloadPages.push({
+                          image_id: m[1],
+                          blocks: blocks.map((b, idx) => ({
+                            id: b.id,
+                            order: b.order ?? idx,
+                            bbox: b.bbox,
+                            polygon: b.polygon || [],
+                            confidence: b.confidence ?? 1.0,
+                            text_direction: b.text_direction || 'horizontal',
+                          })),
+                        });
+                      }
+                    }
+
+                    let batchSucceeded = false;
+                    if (canBatchGroup) {
+                      try {
+                        const resp = await fetch(`${apiBaseUrl}/api/stage/ocr-batch`, {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          signal,
+                          body: JSON.stringify({
+                            pages: batchPayloadPages,
+                            source_lang: storeSnap.sourceLang || 'ja',
+                            keep_alive: true,
+                          }),
+                        });
+                        if (resp.ok) {
+                          const data = await resp.json();
+                          const results = Array.isArray(data?.results) ? data.results : [];
+                          if (results.length === batchPageIds.length) {
+                            for (let gi = 0; gi < batchPageIds.length; gi += 1) {
+                              const pid = batchPageIds[gi];
+                              const resBlocks = Array.isArray(results[gi]?.blocks) ? results[gi].blocks : [];
+                              const byId = new Map(resBlocks.map((b) => [b.id, b]));
+                              const latestPg = useEditorStore.getState().pages.find((p) => p.id === pid);
+                              if (!latestPg) continue;
+                              const updatedBlocks = (latestPg.blocks || []).map((b) => {
+                                const hit = byId.get(b.id);
+                                if (!hit) return b;
+                                const txt = hit.original_text || hit.source_text || '';
+                                return {
+                                  ...b,
+                                  original_text: txt,
+                                  source_text: txt,
+                                  ocr_entropy: hit.ocr_entropy ?? b.ocr_entropy,
+                                  low_ocr_confidence: Boolean(hit.low_ocr_confidence),
+                                };
+                              });
+                              useEditorStore.getState().updatePageData(pid, {
+                                blocks: updatedBlocks,
+                                stageStatus: { ...(latestPg.stageStatus || {}), ocr: 'done' },
+                              });
+                            }
+                            batchSucceeded = true;
+                          }
+                        }
+                      } catch (err) {
+                        if (err?.name === 'AbortError' || signal.aborted || batchCancelRef.current) {
+                          aborted = true;
+                          break;
+                        }
+                        // Fall back cleanly to single-page OCR below
+                      }
+                    }
+
+                    if (!batchSucceeded && !aborted) {
+                      for (const pageId of groupIds) {
+                        await waitWhilePaused(signal);
+                        if (batchCancelRef.current || signal.aborted) {
+                          aborted = true;
+                          break;
+                        }
+                        try {
+                          await runSingleStageOnPage(pageId, stage, restrictedLayerIds, {
+                            keepAlive: true,
+                            isLastPage: false,
+                            isBatch: true,
+                            signal,
+                          });
+                        } catch (err) {
+                          if (err?.name === 'AbortError' || signal.aborted || batchCancelRef.current) {
+                            aborted = true;
+                            break;
+                          }
+                          chunkFailed.add(pageId);
+                        }
+                      }
+                    }
+                    if (aborted) break;
+                  }
+                } else {
                 for (let cIdx = 0; cIdx < chunkIds.length; cIdx += 1) {
                   await waitWhilePaused(signal);
                   if (batchCancelRef.current || signal.aborted) {
@@ -906,6 +1132,7 @@ export function useBatchProcessor({
                     }
                     chunkFailed.add(pageId);
                   }
+                }
                 }
                 if (aborted || batchCancelRef.current || signal.aborted) {
                   aborted = true;
@@ -1012,7 +1239,79 @@ export function useBatchProcessor({
                         isBatch: true,
                         signal,
                       });
-                      if (stage === 'detect') {
+                      if (stage === 'upscale') {
+          const sourceRef =
+            currentPage.cleanedImageId ||
+            currentPage.cleanedImage ||
+            currentPage.originalImageId ||
+            currentPage.originalUrl;
+          if (!sourceRef) {
+            throw new Error(`No cached image available to upscale for ${currentPage.name}`);
+          }
+          const pageOverride = currentPage.upscaleOverride || 'auto';
+          const effectiveRouting =
+            pageOverride === 'force_bw' || pageOverride === 'force_color'
+              ? pageOverride
+              : cfg.upscaleModelRouting || 'auto';
+          const ures = await runStageUpscale(
+            {
+              image_id: sourceRef,
+              preset: cfg.upscalePreset || 'commercial',
+              model_routing: effectiveRouting,
+              force_skip: pageOverride === 'skip',
+              bw_model: cfg.upscaleBwModel || 'upscale-bw-2x',
+              color_model: cfg.upscaleColorModel || 'upscale-color-2x',
+              smart_skip: cfg.upscaleSmartSkip !== false,
+              zero_chroma: cfg.upscaleZeroChroma !== false,
+              tile_size: Number(cfg.upscaleTileSize ?? 256),
+              auto_levels: Boolean(cfg.upscaleAutoLevels),
+              demoire: Boolean(cfg.upscaleDemoire),
+              auto_crop: Boolean(cfg.upscaleAutoCrop),
+            },
+            { apiBaseUrl, signal: activeSignal }
+          );
+          if (!ures?.skipped && ures?.url) {
+            const upscaledUrl = resolveBackendUrl(ures.url, apiBaseUrl);
+            const factor =
+              ures.orig_width > 0 ? ures.width / ures.orig_width : 1;
+            const preUrl =
+              currentPage.preUpscaleUrl ||
+              currentPage.cleanedImage ||
+              currentPage.originalUrl ||
+              null;
+            updatePage(pageId, {
+              preUpscaleUrl: preUrl,
+              upscaledCleanUrl: upscaledUrl,
+              upscaledWidth: ures.width,
+              upscaledHeight: ures.height,
+              upscaleFactor: factor,
+            });
+          }
+          const provRaw = String(ures?.provider || ures?.active_provider || '');
+          const provShort = provRaw.includes('CUDA')
+            ? 'CUDA'
+            : provRaw.includes('Dml')
+            ? 'DirectML'
+            : 'CPU';
+          const rawModel = String(ures?.model_used || '');
+          const friendlyModel = rawModel.includes('uniscale')
+            ? '4x UniScale'
+            : rawModel.includes('realesrgan')
+            ? 'RealESRGAN Anime 6B'
+            : rawModel === 'classic-lanczos3-usm'
+            ? 'Classic Lanczos3'
+            : rawModel || 'ONNX Upscaler';
+          const modelLabel = `${friendlyModel} (${provShort})`;
+          setPipelineProgress?.((prev) =>
+            prev && prev.stage === 'upscale' ? { ...prev, modelLabel } : prev
+          );
+          setPageStatus(pageId, prevStatus === 'idle' ? 'done' : prevStatus, {
+            activeStage: null,
+            error: null,
+          });
+          return { ok: true, skipped: Boolean(ures?.skipped), modelLabel };
+        }
+        if (stage === 'detect') {
                         const detectedPage = useEditorStore
                           .getState()
                           .pages.find((p) => p.id === pageId);
@@ -1355,8 +1654,11 @@ export function useBatchProcessor({
 
   const handleStopBatchQueue = useCallback(() => {
     queueCancelRef.current = true;
+    if (activeUpscaleJobIdRef.current) {
+      controlUpscaleJob(activeUpscaleJobIdRef.current, 'cancel', { apiBaseUrl }).catch(() => {});
+    }
     handleCancelBatch();
-  }, [handleCancelBatch]);
+  }, [apiBaseUrl, handleCancelBatch]);
 
   const buildAutosaveSnapshot = useCallback(
     (overrideProjectId = null, overrideTitle = null, overridePages = null) => {
@@ -1556,6 +1858,8 @@ export function useBatchProcessor({
         if (extracted.length === 0) {
           throw new Error('No pages found in source');
         }
+        const resizedPages = Number(impData.resized_pages || 0);
+        const skippedPages = Number(impData.skipped_pages || 0);
 
         const ts = Date.now();
         const curCfg = useEditorStore.getState().pipelineConfig;
@@ -1600,6 +1904,8 @@ export function useBatchProcessor({
                   ...q,
                   projectId: itemPid,
                   pageCount: pinnedPages.length,
+                  resizedPages,
+                  skippedPages,
                   status: 'ready',
                   progressText: `Ready to Edit (${pinnedPages.length}p)`,
                   error: null,
@@ -1608,9 +1914,15 @@ export function useBatchProcessor({
           )
         );
         setIsBatchQueueOpen(false);
+        const normNotes = [];
+        if (resizedPages > 0) normNotes.push(`${resizedPages} oversized auto-scaled`);
+        if (skippedPages > 0) normNotes.push(`${skippedPages} corrupt skipped`);
         setStatusBanner({
-          type: 'success',
-          message: `Imported and opened "${item.name}" (${pinnedPages.length} pages) for editing.`,
+          type: skippedPages > 0 ? 'warning' : 'success',
+          message:
+            normNotes.length > 0
+              ? `Imported "${item.name}" (${pinnedPages.length}p · ${normNotes.join(', ')}).`
+              : `Imported and opened "${item.name}" (${pinnedPages.length} pages) for editing.`,
         });
       } catch (err) {
         setStatusBanner({
@@ -1774,8 +2086,10 @@ export function useBatchProcessor({
   }, [apiBaseUrl, isQueueRunning, queueItems]);
 
   const handleStartBatchQueue = useCallback(
-    async (profilesList = [], targetIds = null, overrideOutputDir = null) => {
-      const isAutoExport = queueRunMode === 'auto_export';
+    async (profilesList = [], targetIds = null, overrideOutputDir = null, batchMode = 'tl') => {
+      const isUpscaleOnly = batchMode === 'upscale';
+      const isTlUpscale = batchMode === 'tl_upscale';
+      const isAutoExport = queueRunMode === 'auto_export' || isUpscaleOnly;
       const targetDir = String(overrideOutputDir ?? queueOutputDir).trim();
       if (queueItems.length === 0 || isQueueRunning) return;
       if (isAutoExport && !targetDir) return;
@@ -1785,6 +2099,171 @@ export function useBatchProcessor({
         ? queueItems.filter((q) => idSet.has(q.id))
         : queueItems.filter((q) => q.selected !== false);
       if (snapshotItems.length === 0) return;
+
+      // Mode 3: Zero-Cache Streaming Archive Upscaler (Upscale Only, offline, no LLM)
+      if (isUpscaleOnly) {
+        queueCancelRef.current = false;
+        setIsQueueRunning(true);
+        fetch(`${apiBaseUrl}/api/system/keep-awake`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: true }),
+        }).catch(() => {});
+        fetch(`${apiBaseUrl}/api/system/taskbar-progress`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'normal', value: 0, max: Math.max(1, snapshotItems.length) }),
+        }).catch(() => {});
+
+        const cfg = useEditorStore.getState().pipelineConfig;
+        const sep = targetDir.includes('\\') ? '\\' : '/';
+        const cleanDir = targetDir.replace(/[\\/]+$/, '');
+
+        try {
+          for (let i = 0; i < snapshotItems.length; i += 1) {
+            if (queueCancelRef.current) break;
+            const item = snapshotItems[i];
+            const outExt = queueExportFormat === 'pdf' ? 'pdf' : 'cbz';
+            const outName = formatBatchExportFilename(queueFilenamePattern, item.stem, outExt);
+            const outPath = `${cleanDir}${sep}${outName}`;
+
+            setQueueItems((prev) =>
+              prev.map((q) =>
+                q.id === item.id ? { ...q, status: 'processing', progressText: 'Starting…', error: null } : q
+              )
+            );
+
+            try {
+                const started = await startUpscaleArchiveJob(
+                {
+                  input_path: item.path,
+                  output_path: outPath,
+                  preset: cfg.upscalePreset || 'commercial',
+                  model_routing: cfg.upscaleModelRouting || 'auto',
+                  bw_model: cfg.upscaleBwModel || 'upscale-bw-2x',
+                  color_model: cfg.upscaleColorModel || 'upscale-color-2x',
+                  smart_skip: cfg.upscaleSmartSkip !== false,
+                  zero_chroma: cfg.upscaleZeroChroma !== false,
+                  tile_size: Number(cfg.upscaleTileSize ?? 256),
+                  format: cfg.upscaleFormat || 'jpeg',
+                  quality: Number(cfg.upscaleQuality ?? 90),
+                  auto_grayscale: cfg.upscaleAutoGrayscale !== false,
+                  auto_levels: Boolean(cfg.upscaleAutoLevels),
+                  demoire: Boolean(cfg.upscaleDemoire),
+                  auto_crop: Boolean(cfg.upscaleAutoCrop),
+                  split_spreads: Boolean(cfg.upscaleSplitSpreads),
+                  join_spreads: Boolean(cfg.upscaleJoinSpreads),
+                  target_volume_mb: Number(cfg.upscaleTargetVolumeMb ?? 0),
+                },
+                { apiBaseUrl }
+              );
+              const jobId = started?.job_id;
+              activeUpscaleJobIdRef.current = jobId || null;
+
+              let finalStatus = null;
+              while (jobId) {
+                await new Promise((r) => setTimeout(r, 350));
+                const st = await getUpscaleJobStatus(jobId, { apiBaseUrl });
+                finalStatus = st;
+                const cur = st?.current_page || 0;
+                const tot = st?.total_pages || 0;
+                const bw = st?.bw_pages || 0;
+                const col = st?.color_pages || 0;
+                const label =
+                  st?.status === 'paused'
+                    ? `Paused ${cur}/${tot}`
+                    : `Upscaling ${cur}/${tot} · B&W: ${bw} · Color: ${col}`;
+                setQueueItems((prev) =>
+                  prev.map((q) => (q.id === item.id ? { ...q, progressText: label } : q))
+                );
+                if (tot > 0) {
+                  fetch(`${apiBaseUrl}/api/system/taskbar-progress`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      state: st?.status === 'paused' ? 'paused' : 'normal',
+                      value: cur,
+                      max: tot,
+                    }),
+                  }).catch(() => {});
+                }
+                if (
+                  st?.status === 'done' ||
+                  st?.status === 'cancelled' ||
+                  st?.status === 'error'
+                ) {
+                  break;
+                }
+              }
+              activeUpscaleJobIdRef.current = null;
+
+              if (finalStatus?.status === 'done') {
+                setQueueItems((prev) =>
+                  prev.map((q) =>
+                    q.id === item.id
+                      ? {
+                          ...q,
+                          status: 'done',
+                          progressText: `Done (${finalStatus.total_pages || 0}p)`,
+                          upscaleReport: {
+                            totalPages: finalStatus.total_pages || 0,
+                            skippedPages: finalStatus.skipped_pages || 0,
+                            bwPages: finalStatus.bw_pages || 0,
+                            colorPages: finalStatus.color_pages || 0,
+                            outputBytes: finalStatus.output_bytes || 0,
+                            elapsedMs: finalStatus.elapsed_ms || 0,
+                            outputPath: finalStatus.output_path || outPath,
+                          },
+                          mvbStats: finalStatus.mvb_stats || null,
+                        }
+                      : q
+                  )
+                );
+              } else if (finalStatus?.status === 'cancelled') {
+                setQueueItems((prev) =>
+                  prev.map((q) =>
+                    q.id === item.id ? { ...q, status: 'queued', progressText: 'Cancelled' } : q
+                  )
+                );
+                break;
+              } else {
+                throw new Error(finalStatus?.error || 'Upscale job failed');
+              }
+            } catch (err) {
+              activeUpscaleJobIdRef.current = null;
+              setQueueItems((prev) =>
+                prev.map((q) =>
+                  q.id === item.id
+                    ? { ...q, status: 'error', progressText: 'Error', error: err?.message || String(err) }
+                    : q
+                )
+              );
+            }
+          }
+        } finally {
+          activeUpscaleJobIdRef.current = null;
+          await unloadPipelineStage('upscale', { apiBaseUrl });
+          setIsQueueRunning(false);
+          fetch(`${apiBaseUrl}/api/system/keep-awake`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: false }),
+          }).catch(() => {});
+          fetch(`${apiBaseUrl}/api/system/taskbar-progress`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ state: 'none' }),
+          }).catch(() => {});
+        }
+        return;
+      }
+
+      if (isTlUpscale) {
+        const curCfg = useEditorStore.getState().pipelineConfig;
+        if (curCfg.upscaleMode === 'off') {
+          useEditorStore.getState().setPipelineConfig({ upscaleMode: 'on_export' });
+        }
+      }
 
       await flushCurrentProjectAutosave();
       queueCancelRef.current = false;
@@ -1905,6 +2384,17 @@ export function useBatchProcessor({
             if (extracted.length === 0) {
               throw new Error('No pages found in source');
             }
+            const resizedPages = Number(impData.resized_pages || 0);
+            const skippedPages = Number(impData.skipped_pages || 0);
+            if (resizedPages > 0 || skippedPages > 0) {
+              const parts = [];
+              if (resizedPages > 0) parts.push(`${resizedPages} oversized page(s) auto-scaled`);
+              if (skippedPages > 0) parts.push(`${skippedPages} unreadable page(s) skipped`);
+              setStatusBanner({
+                type: skippedPages > 0 ? 'warning' : 'info',
+                message: `${item.name}: ${parts.join(', ')}.`,
+              });
+            }
 
             const ts = Date.now();
             const curCfg = useEditorStore.getState().pipelineConfig;
@@ -1939,6 +2429,8 @@ export function useBatchProcessor({
             activeQueueItemIdRef.current = item.id;
             updateQueueRow(item.id, {
               pageCount: importedPages.length,
+              resizedPages,
+              skippedPages,
               status: 'processing',
               progressText: `Processing p.1/${importedPages.length}`,
             });

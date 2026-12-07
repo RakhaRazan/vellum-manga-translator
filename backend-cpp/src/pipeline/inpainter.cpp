@@ -34,6 +34,7 @@ namespace {
 
 using util::StbiPtr;
 using util::resize_rgb_bilinear;
+using util::resize_rgb_bilinear_into;
 
 struct ScopeInpainterUnload {
     LamaInpainter* inpainter = nullptr;
@@ -60,19 +61,24 @@ inline uint8_t rgb_to_luma(uint8_t r, uint8_t g, uint8_t b) {
     return static_cast<uint8_t>(clampi(static_cast<int>(std::lround(y)), 0, 255));
 }
 
-std::vector<uint8_t> resize_mask_nearest(
+void resize_mask_nearest_into(
     const uint8_t* src,
     int src_w,
     int src_h,
     int dst_w,
-    int dst_h) {
-    std::vector<uint8_t> dst(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h), 0);
-    if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) {
-        return dst;
+    int dst_h,
+    std::vector<uint8_t>& dst) {
+    const size_t total = (dst_w > 0 && dst_h > 0)
+        ? (static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h))
+        : 0ULL;
+    dst.resize(total);
+    if (!src || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) {
+        std::fill(dst.begin(), dst.end(), static_cast<uint8_t>(0));
+        return;
     }
     if (src_w == dst_w && src_h == dst_h) {
-        std::memcpy(dst.data(), src, dst.size());
-        return dst;
+        std::memcpy(dst.data(), src, total);
+        return;
     }
     const float sx_ratio = static_cast<float>(src_w) / static_cast<float>(dst_w);
     const float sy_ratio = static_cast<float>(src_h) / static_cast<float>(dst_h);
@@ -85,6 +91,16 @@ std::vector<uint8_t> resize_mask_nearest(
             drow[x] = (srow[sx] > 127) ? 255 : 0;
         }
     }
+}
+
+std::vector<uint8_t> resize_mask_nearest(
+    const uint8_t* src,
+    int src_w,
+    int src_h,
+    int dst_w,
+    int dst_h) {
+    std::vector<uint8_t> dst;
+    resize_mask_nearest_into(src, src_w, src_h, dst_w, dst_h, dst);
     return dst;
 }
 
@@ -695,6 +711,12 @@ void LamaInpainter::unload() {
     cached_aot_session_.reset();
     cached_aot_path_.clear();
     cached_aot_force_cpu_ = false;
+    std::vector<uint8_t>().swap(roi_tile_rgb_);
+    std::vector<uint8_t>().swap(roi_tile_mask_);
+    std::vector<uint8_t>().swap(roi_resized_rgb_);
+    std::vector<uint8_t>().swap(roi_resized_mask_);
+    std::vector<uint8_t>().swap(roi_inpainted_512_);
+    std::vector<uint8_t>().swap(roi_restored_);
 }
 
 std::vector<uint8_t> LamaInpainter::decode_rgb_from_bytes(
@@ -1149,6 +1171,15 @@ OrtSessionHandle& LamaInpainter::ensure_session(
     cached_session_ = ModelManager::create_ort_session(resolved.model_path, force_cpu);
     cached_model_path_ = resolved.model_path;
     cached_force_cpu_ = force_cpu;
+    cached_supports_dynamic_batch_ = false;
+    try {
+        const auto shape = cached_session_->session->GetInputTypeInfo(0)
+                               .GetTensorTypeAndShapeInfo()
+                               .GetShape();
+        cached_supports_dynamic_batch_ = (!shape.empty() && shape[0] <= 0);
+    } catch (...) {
+        cached_supports_dynamic_batch_ = false;
+    }
     return *cached_session_;
 }
 
@@ -1165,6 +1196,15 @@ OrtSessionHandle& LamaInpainter::ensure_aot_session(
     cached_aot_session_ = ModelManager::create_ort_session(resolved.model_path, force_cpu);
     cached_aot_path_ = resolved.model_path;
     cached_aot_force_cpu_ = force_cpu;
+    cached_aot_supports_dynamic_batch_ = false;
+    try {
+        const auto shape = cached_aot_session_->session->GetInputTypeInfo(0)
+                               .GetTensorTypeAndShapeInfo()
+                               .GetShape();
+        cached_aot_supports_dynamic_batch_ = (!shape.empty() && shape[0] <= 0);
+    } catch (...) {
+        cached_aot_supports_dynamic_batch_ = false;
+    }
     return *cached_aot_session_;
 }
 
@@ -1339,6 +1379,121 @@ std::vector<uint8_t> LamaInpainter::run_tile_512(
     return out_rgb;
 }
 
+std::vector<std::vector<uint8_t>> LamaInpainter::run_tiles_512_batched(
+    const std::vector<const uint8_t*>& tile_rgbs,
+    const std::vector<const uint8_t*>& tile_masks,
+    const ResolvedLamaModel& resolved,
+    bool force_cpu) {
+    const size_t n = std::min(tile_rgbs.size(), tile_masks.size());
+    std::vector<std::vector<uint8_t>> results(n);
+    if (n == 0) return results;
+
+    OrtSessionHandle& handle = ensure_session(resolved, force_cpu);
+    const bool is_gpu_ep =
+        (handle.active_provider == "CUDAExecutionProvider" ||
+         handle.active_provider == "DmlExecutionProvider");
+    if (n < 2 || !cached_supports_dynamic_batch_ || !is_gpu_ep) {
+        for (size_t i = 0; i < n; ++i) {
+            results[i] = run_tile_512(tile_rgbs[i], tile_masks[i], resolved, force_cpu);
+        }
+        return results;
+    }
+
+    constexpr size_t kPlane = static_cast<size_t>(kTileSize) * static_cast<size_t>(kTileSize);
+    static constexpr float kInv255 = 1.0f / 255.0f;
+    Ort::MemoryInfo mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    const char* in_names[] = {"image", "mask"};
+    const char* out_names[] = {"output"};
+
+    for (size_t start = 0; start < n; start += kMaxInpaintBatch) {
+        const size_t b_cnt = std::min(kMaxInpaintBatch, n - start);
+        if (b_cnt == 1 || !cached_supports_dynamic_batch_) {
+            for (size_t k = 0; k < b_cnt; ++k) {
+                results[start + k] = run_tile_512(tile_rgbs[start + k], tile_masks[start + k], resolved, force_cpu);
+            }
+            continue;
+        }
+
+        batch_img_scratch_.resize(b_cnt * 3ULL * kPlane);
+        batch_mask_scratch_.resize(b_cnt * kPlane);
+
+        for (size_t b = 0; b < b_cnt; ++b) {
+            const uint8_t* src_rgb = tile_rgbs[start + b];
+            const uint8_t* src_mask = tile_masks[start + b];
+            float* ch0 = batch_img_scratch_.data() + b * 3ULL * kPlane;
+            float* ch1 = ch0 + kPlane;
+            float* ch2 = ch0 + 2ULL * kPlane;
+            float* m_dst = batch_mask_scratch_.data() + b * kPlane;
+            for (size_t i = 0; i < kPlane; ++i) {
+                const uint8_t* px = src_rgb + i * 3ULL;
+                ch0[i] = static_cast<float>(px[0]) * kInv255;
+                ch1[i] = static_cast<float>(px[1]) * kInv255;
+                ch2[i] = static_cast<float>(px[2]) * kInv255;
+                m_dst[i] = (src_mask[i] > 127) ? 1.0f : 0.0f;
+            }
+        }
+
+        try {
+            const std::array<int64_t, 4> img_shape = {
+                static_cast<int64_t>(b_cnt), 3, kTileSize, kTileSize
+            };
+            const std::array<int64_t, 4> mask_shape = {
+                static_cast<int64_t>(b_cnt), 1, kTileSize, kTileSize
+            };
+            std::array<Ort::Value, 2> inputs = {
+                Ort::Value::CreateTensor<float>(
+                    mem_info, batch_img_scratch_.data(), batch_img_scratch_.size(),
+                    img_shape.data(), img_shape.size()),
+                Ort::Value::CreateTensor<float>(
+                    mem_info, batch_mask_scratch_.data(), batch_mask_scratch_.size(),
+                    mask_shape.data(), mask_shape.size()),
+            };
+            const bool is_cuda = (handle.active_provider == "CUDAExecutionProvider");
+            Ort::RunOptions ro = make_shrink_run_options(true, is_cuda);
+            auto outputs = handle.session->Run(
+                ro, in_names, inputs.data(), inputs.size(), out_names, 1);
+
+            const float* out_ptr = outputs[0].GetTensorData<float>();
+            const size_t elem_cnt = outputs[0].GetTensorTypeAndShapeInfo().GetElementCount();
+            if (elem_cnt < b_cnt * 3ULL * kPlane) {
+                throw std::runtime_error("Unexpected batched LaMa ONNX output element count.");
+            }
+
+            for (size_t b = 0; b < b_cnt; ++b) {
+                const float* o0 = out_ptr + b * 3ULL * kPlane;
+                const float* o1 = o0 + kPlane;
+                const float* o2 = o0 + 2ULL * kPlane;
+                float min_v = 0.0f, max_v = 0.0f;
+                for (size_t i = 0; i < 3ULL * kPlane; i += 64) {
+                    if (o0[i] < min_v) min_v = o0[i];
+                    if (o0[i] > max_v) max_v = o0[i];
+                }
+                const bool is_tanh = (min_v < -0.05f && max_v <= 1.5f);
+                const float out_scale = (max_v <= 1.5f) ? 255.0f : 1.0f;
+
+                std::vector<uint8_t> out_rgb(3ULL * kPlane);
+                for (size_t i = 0; i < kPlane; ++i) {
+                    uint8_t* dst = out_rgb.data() + i * 3ULL;
+                    const float r_val = is_tanh ? ((o0[i] + 1.0f) * 127.5f) : (o0[i] * out_scale);
+                    const float g_val = is_tanh ? ((o1[i] + 1.0f) * 127.5f) : (o1[i] * out_scale);
+                    const float b_val = is_tanh ? ((o2[i] + 1.0f) * 127.5f) : (o2[i] * out_scale);
+                    dst[0] = static_cast<uint8_t>(clampi(static_cast<int>(std::lround(r_val)), 0, 255));
+                    dst[1] = static_cast<uint8_t>(clampi(static_cast<int>(std::lround(g_val)), 0, 255));
+                    dst[2] = static_cast<uint8_t>(clampi(static_cast<int>(std::lround(b_val)), 0, 255));
+                }
+                results[start + b] = std::move(out_rgb);
+            }
+        } catch (const Ort::Exception&) {
+            // Static batch shape or VRAM OOM -> disable dynamic batching and fall back cleanly to B = 1
+            cached_supports_dynamic_batch_ = false;
+            for (size_t k = 0; k < b_cnt; ++k) {
+                results[start + k] = run_tile_512(tile_rgbs[start + k], tile_masks[start + k], resolved, force_cpu);
+            }
+        }
+    }
+    return results;
+}
+
 bool LamaInpainter::inpaint_roi(
     std::vector<uint8_t>& canvas,
     int orig_w,
@@ -1385,7 +1540,8 @@ bool LamaInpainter::inpaint_roi(
         const int wx1 = clampi(cx - win_size / 2, 0, orig_w - win_size);
         const int wy1 = clampi(cy - win_size / 2, 0, orig_h - win_size);
 
-        std::vector<uint8_t> tile_rgb(static_cast<size_t>(win_size) * static_cast<size_t>(win_size) * 3ULL);
+        roi_tile_rgb_.resize(static_cast<size_t>(win_size) * static_cast<size_t>(win_size) * 3ULL);
+        auto& tile_rgb = roi_tile_rgb_;
         for (int ty = 0; ty < win_size; ++ty) {
             std::memcpy(
                 tile_rgb.data() + static_cast<size_t>(ty) * static_cast<size_t>(win_size) * 3ULL,
@@ -1394,7 +1550,8 @@ bool LamaInpainter::inpaint_roi(
         }
 
         // Restrict tile mask strictly to the current padded ROI
-        std::vector<uint8_t> tile_mask(static_cast<size_t>(win_size) * static_cast<size_t>(win_size), 0);
+        roi_tile_mask_.assign(static_cast<size_t>(win_size) * static_cast<size_t>(win_size), 0);
+        auto& tile_mask = roi_tile_mask_;
         const int rel_x1 = x1 - wx1;
         const int rel_y1 = y1 - wy1;
         for (int ry = 0; ry < roi_h; ++ry) {
@@ -1404,15 +1561,15 @@ bool LamaInpainter::inpaint_roi(
                 static_cast<size_t>(roi_w));
         }
 
-        std::vector<uint8_t> inpainted_tile;
         if (win_size == kTileSize) {
-            inpainted_tile = run_tile_512(tile_rgb.data(), tile_mask.data(), resolved, force_cpu);
+            roi_restored_ = run_tile_512(tile_rgb.data(), tile_mask.data(), resolved, force_cpu);
         } else {
-            const auto resized_rgb = resize_rgb_bilinear(tile_rgb.data(), win_size, win_size, kTileSize, kTileSize);
-            const auto resized_mask = resize_mask_nearest(tile_mask.data(), win_size, win_size, kTileSize, kTileSize);
-            const auto inpainted_512 = run_tile_512(resized_rgb.data(), resized_mask.data(), resolved, force_cpu);
-            inpainted_tile = resize_rgb_bilinear(inpainted_512.data(), kTileSize, kTileSize, win_size, win_size);
+            resize_rgb_bilinear_into(tile_rgb.data(), win_size, win_size, kTileSize, kTileSize, roi_resized_rgb_);
+            resize_mask_nearest_into(tile_mask.data(), win_size, win_size, kTileSize, kTileSize, roi_resized_mask_);
+            roi_inpainted_512_ = run_tile_512(roi_resized_rgb_.data(), roi_resized_mask_.data(), resolved, force_cpu);
+            resize_rgb_bilinear_into(roi_inpainted_512_.data(), kTileSize, kTileSize, win_size, win_size, roi_restored_);
         }
+        auto& inpainted_tile = roi_restored_;
 
         if (enable_tone_match) {
             if (apply_tone_match(tile_rgb.data(), inpainted_tile, tile_mask.data(), win_size, win_size) &&
@@ -1448,8 +1605,10 @@ bool LamaInpainter::inpaint_roi(
     }
 
     // Case 2: Oversized ROI (>win_size) or small image (<win_size) -> resize ROI to 512x512 and restore
-    std::vector<uint8_t> roi_rgb(static_cast<size_t>(roi_w) * static_cast<size_t>(roi_h) * 3ULL);
-    std::vector<uint8_t> roi_mask(static_cast<size_t>(roi_w) * static_cast<size_t>(roi_h));
+    roi_tile_rgb_.resize(static_cast<size_t>(roi_w) * static_cast<size_t>(roi_h) * 3ULL);
+    roi_tile_mask_.resize(static_cast<size_t>(roi_w) * static_cast<size_t>(roi_h));
+    auto& roi_rgb = roi_tile_rgb_;
+    auto& roi_mask = roi_tile_mask_;
     for (int ry = 0; ry < roi_h; ++ry) {
         std::memcpy(
             roi_rgb.data() + static_cast<size_t>(ry) * static_cast<size_t>(roi_w) * 3ULL,
@@ -1461,13 +1620,12 @@ bool LamaInpainter::inpaint_roi(
             static_cast<size_t>(roi_w));
     }
 
-    const std::vector<uint8_t> resized_rgb = resize_rgb_bilinear(roi_rgb.data(), roi_w, roi_h, kTileSize, kTileSize);
-    const std::vector<uint8_t> resized_mask = resize_mask_nearest(roi_mask.data(), roi_w, roi_h, kTileSize, kTileSize);
+    resize_rgb_bilinear_into(roi_rgb.data(), roi_w, roi_h, kTileSize, kTileSize, roi_resized_rgb_);
+    resize_mask_nearest_into(roi_mask.data(), roi_w, roi_h, kTileSize, kTileSize, roi_resized_mask_);
 
-    const std::vector<uint8_t> inpainted_512 =
-        run_tile_512(resized_rgb.data(), resized_mask.data(), resolved, force_cpu);
-    std::vector<uint8_t> restored_roi =
-        resize_rgb_bilinear(inpainted_512.data(), kTileSize, kTileSize, roi_w, roi_h);
+    roi_inpainted_512_ = run_tile_512(roi_resized_rgb_.data(), roi_resized_mask_.data(), resolved, force_cpu);
+    resize_rgb_bilinear_into(roi_inpainted_512_.data(), kTileSize, kTileSize, roi_w, roi_h, roi_restored_);
+    auto& restored_roi = roi_restored_;
 
     if (enable_tone_match) {
         if (apply_tone_match(roi_rgb.data(), restored_roi, roi_mask.data(), roi_w, roi_h) &&
@@ -1543,7 +1701,7 @@ InpaintResult LamaInpainter::inpaint_rgb(
         constexpr int kRingPx = 4;
         constexpr int kBubbleCorePx = 3;
         constexpr size_t kMinRingPixels = 16;
-        constexpr double kMaxMeanDev = 10.0;
+        constexpr double kMaxMeanDev = 14.0;
         constexpr double kMaxOutlierDev = 64.0;
         constexpr int kTeleaCollar = 8;
         constexpr float kTeleaRadius = 5.0f;
@@ -2175,10 +2333,10 @@ InpaintResult LamaInpainter::inpaint_rgb(
                 if (win_size == kTileSize) {
                     scratch_restored = run_aot_tile_512(tile_rgb.data(), tile_mask.data(), *resolved_aot, options.force_cpu);
                 } else {
-                    scratch_resized_rgb = resize_rgb_bilinear(tile_rgb.data(), win_size, win_size, kTileSize, kTileSize);
-                    scratch_resized_mask = resize_mask_nearest(tile_mask.data(), win_size, win_size, kTileSize, kTileSize);
+                    resize_rgb_bilinear_into(tile_rgb.data(), win_size, win_size, kTileSize, kTileSize, scratch_resized_rgb);
+                    resize_mask_nearest_into(tile_mask.data(), win_size, win_size, kTileSize, kTileSize, scratch_resized_mask);
                     scratch_inpainted_512 = run_aot_tile_512(scratch_resized_rgb.data(), scratch_resized_mask.data(), *resolved_aot, options.force_cpu);
-                    scratch_restored = resize_rgb_bilinear(scratch_inpainted_512.data(), kTileSize, kTileSize, win_size, win_size);
+                    resize_rgb_bilinear_into(scratch_inpainted_512.data(), kTileSize, kTileSize, win_size, win_size, scratch_restored);
                 }
                 auto& inpainted_tile = scratch_restored;
 
@@ -2209,10 +2367,10 @@ InpaintResult LamaInpainter::inpaint_rgb(
                 return true;
             }
 
-            scratch_resized_rgb = resize_rgb_bilinear(roi_rgb.data(), roi_w, roi_h, kTileSize, kTileSize);
-            scratch_resized_mask = resize_mask_nearest(roi_mask.data(), roi_w, roi_h, kTileSize, kTileSize);
+            resize_rgb_bilinear_into(roi_rgb.data(), roi_w, roi_h, kTileSize, kTileSize, scratch_resized_rgb);
+            resize_mask_nearest_into(roi_mask.data(), roi_w, roi_h, kTileSize, kTileSize, scratch_resized_mask);
             scratch_inpainted_512 = run_aot_tile_512(scratch_resized_rgb.data(), scratch_resized_mask.data(), *resolved_aot, options.force_cpu);
-            scratch_restored = resize_rgb_bilinear(scratch_inpainted_512.data(), kTileSize, kTileSize, roi_w, roi_h);
+            resize_rgb_bilinear_into(scratch_inpainted_512.data(), kTileSize, kTileSize, roi_w, roi_h, scratch_restored);
             auto& restored = scratch_restored;
 
             if (options.enable_tone_match) {
@@ -2250,36 +2408,146 @@ InpaintResult LamaInpainter::inpaint_rgb(
         return false;
     };
 
-    if (!merged_rois.empty()) {
-        for (const auto& box : merged_rois) {
-            if (wants_aot || wants_diffusion) {
-                if (run_custom_roi(box, 0)) ++tiles_count;
-            } else if (resolved.has_value() && inpaint_roi(
-                    canvas,
-                    width,
-                    height,
-                    working_mask,
-                    box,
-                    /*padding=*/0,
-                    neural_tile_size,
-                    *resolved,
-                    options.force_cpu,
-                    options.enable_tone_match,
-                    &tone_match_applied)) {
+    const auto& active_rois = !merged_rois.empty() ? merged_rois : neural_boxes;
+    const int active_pad = !merged_rois.empty() ? 0 : options.tile_padding;
+
+    if (!wants_aot && !wants_diffusion && resolved.has_value() && active_rois.size() >= 2) {
+        // Prepare valid 512x512 neural tiles and run in mini-batches of up to kMaxInpaintBatch (4)
+        struct PreparedTile {
+            int wx1 = 0, wy1 = 0, win_w = 0, win_h = 0;
+            bool is_exact_512 = false;
+            std::vector<uint8_t> orig_rgb;
+            std::vector<uint8_t> orig_mask;
+            std::vector<uint8_t> tile512_rgb;
+            std::vector<uint8_t> tile512_mask;
+        };
+        std::vector<PreparedTile> prepared;
+        prepared.reserve(active_rois.size());
+
+        const int win_size = clampi(neural_tile_size, 256, 1024);
+        for (const auto& box : active_rois) {
+            const int x1 = clampi(box[0] - active_pad, 0, width);
+            const int y1 = clampi(box[1] - active_pad, 0, height);
+            const int x2 = clampi(box[2] + active_pad, 0, width);
+            const int y2 = clampi(box[3] + active_pad, 0, height);
+            const int roi_w = x2 - x1;
+            const int roi_h = y2 - y1;
+            if (roi_w <= 0 || roi_h <= 0) continue;
+
+            bool has_masked_px = false;
+            for (int ry = 0; ry < roi_h && !has_masked_px; ++ry) {
+                const uint8_t* mrow = working_mask.data() + static_cast<size_t>(y1 + ry) * static_cast<size_t>(width) + static_cast<size_t>(x1);
+                for (int rx = 0; rx < roi_w; ++rx) {
+                    if (mrow[rx] > 0) { has_masked_px = true; break; }
+                }
+            }
+            if (!has_masked_px) continue;
+
+            PreparedTile pt;
+            if (roi_w <= win_size && roi_h <= win_size && width >= win_size && height >= win_size) {
+                const int cx = (x1 + x2) / 2;
+                const int cy = (y1 + y2) / 2;
+                pt.wx1 = clampi(cx - win_size / 2, 0, width - win_size);
+                pt.wy1 = clampi(cy - win_size / 2, 0, height - win_size);
+                pt.win_w = win_size;
+                pt.win_h = win_size;
+                pt.orig_rgb.resize(static_cast<size_t>(win_size) * static_cast<size_t>(win_size) * 3ULL);
+                for (int ty = 0; ty < win_size; ++ty) {
+                    std::memcpy(
+                        pt.orig_rgb.data() + static_cast<size_t>(ty) * static_cast<size_t>(win_size) * 3ULL,
+                        canvas.data() + (static_cast<size_t>(pt.wy1 + ty) * static_cast<size_t>(width) + static_cast<size_t>(pt.wx1)) * 3ULL,
+                        static_cast<size_t>(win_size) * 3ULL);
+                }
+                pt.orig_mask.assign(static_cast<size_t>(win_size) * static_cast<size_t>(win_size), 0);
+                const int rel_x1 = x1 - pt.wx1;
+                const int rel_y1 = y1 - pt.wy1;
+                for (int ry = 0; ry < roi_h; ++ry) {
+                    std::memcpy(
+                        pt.orig_mask.data() + static_cast<size_t>(rel_y1 + ry) * static_cast<size_t>(win_size) + static_cast<size_t>(rel_x1),
+                        working_mask.data() + static_cast<size_t>(y1 + ry) * static_cast<size_t>(width) + static_cast<size_t>(x1),
+                        static_cast<size_t>(roi_w));
+                }
+            } else {
+                pt.wx1 = x1;
+                pt.wy1 = y1;
+                pt.win_w = roi_w;
+                pt.win_h = roi_h;
+                pt.orig_rgb.resize(static_cast<size_t>(roi_w) * static_cast<size_t>(roi_h) * 3ULL);
+                pt.orig_mask.resize(static_cast<size_t>(roi_w) * static_cast<size_t>(roi_h));
+                for (int ry = 0; ry < roi_h; ++ry) {
+                    std::memcpy(
+                        pt.orig_rgb.data() + static_cast<size_t>(ry) * static_cast<size_t>(roi_w) * 3ULL,
+                        canvas.data() + (static_cast<size_t>(y1 + ry) * static_cast<size_t>(width) + static_cast<size_t>(x1)) * 3ULL,
+                        static_cast<size_t>(roi_w) * 3ULL);
+                    std::memcpy(
+                        pt.orig_mask.data() + static_cast<size_t>(ry) * static_cast<size_t>(roi_w),
+                        working_mask.data() + static_cast<size_t>(y1 + ry) * static_cast<size_t>(width) + static_cast<size_t>(x1),
+                        static_cast<size_t>(roi_w));
+                }
+            }
+
+            pt.is_exact_512 = (pt.win_w == kTileSize && pt.win_h == kTileSize);
+            if (!pt.is_exact_512) {
+                pt.tile512_rgb = resize_rgb_bilinear(pt.orig_rgb.data(), pt.win_w, pt.win_h, kTileSize, kTileSize);
+                pt.tile512_mask = resize_mask_nearest(pt.orig_mask.data(), pt.win_w, pt.win_h, kTileSize, kTileSize);
+            }
+            prepared.push_back(std::move(pt));
+        }
+
+        if (!prepared.empty()) {
+            std::vector<const uint8_t*> rgb_ptrs;
+            std::vector<const uint8_t*> mask_ptrs;
+            rgb_ptrs.reserve(prepared.size());
+            mask_ptrs.reserve(prepared.size());
+            for (const auto& pt : prepared) {
+                rgb_ptrs.push_back(pt.is_exact_512 ? pt.orig_rgb.data() : pt.tile512_rgb.data());
+                mask_ptrs.push_back(pt.is_exact_512 ? pt.orig_mask.data() : pt.tile512_mask.data());
+            }
+
+            auto out_tiles = run_tiles_512_batched(rgb_ptrs, mask_ptrs, *resolved, options.force_cpu);
+            for (size_t ti = 0; ti < prepared.size() && ti < out_tiles.size(); ++ti) {
+                auto& pt = prepared[ti];
+                std::vector<uint8_t> restored = pt.is_exact_512
+                    ? std::move(out_tiles[ti])
+                    : resize_rgb_bilinear(out_tiles[ti].data(), kTileSize, kTileSize, pt.win_w, pt.win_h);
+
+                if (options.enable_tone_match) {
+                    if (apply_tone_match(pt.orig_rgb.data(), restored, pt.orig_mask.data(), pt.win_w, pt.win_h)) {
+                        tone_match_applied = true;
+                    }
+                }
+                if (math_inpaint::poissonBlendRegionSOR(
+                        pt.orig_rgb.data(), restored.data(), pt.orig_mask.data(),
+                        pt.win_w, pt.win_h, 0, 0, pt.win_w, pt.win_h)) {
+                    restored.swap(pt.orig_rgb);
+                }
+
+                for (int ty = 0; ty < pt.win_h; ++ty) {
+                    const uint8_t* mrow = pt.orig_mask.data() + static_cast<size_t>(ty) * static_cast<size_t>(pt.win_w);
+                    const uint8_t* srow = restored.data() + static_cast<size_t>(ty) * static_cast<size_t>(pt.win_w) * 3ULL;
+                    uint8_t* drow = canvas.data() + (static_cast<size_t>(pt.wy1 + ty) * static_cast<size_t>(width) + static_cast<size_t>(pt.wx1)) * 3ULL;
+                    for (int tx = 0; tx < pt.win_w; ++tx) {
+                        if (mrow[tx] > 0) {
+                            drow[tx * 3 + 0] = srow[tx * 3 + 0];
+                            drow[tx * 3 + 1] = srow[tx * 3 + 1];
+                            drow[tx * 3 + 2] = srow[tx * 3 + 2];
+                        }
+                    }
+                }
                 ++tiles_count;
             }
         }
     } else {
-        for (const auto& box : neural_boxes) {
+        for (const auto& box : active_rois) {
             if (wants_aot || wants_diffusion) {
-                if (run_custom_roi(box, options.tile_padding)) ++tiles_count;
+                if (run_custom_roi(box, active_pad)) ++tiles_count;
             } else if (resolved.has_value() && inpaint_roi(
                     canvas,
                     width,
                     height,
                     working_mask,
                     box,
-                    options.tile_padding,
+                    active_pad,
                     neural_tile_size,
                     *resolved,
                     options.force_cpu,

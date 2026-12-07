@@ -377,6 +377,26 @@ std::string backend_slug_from_provider(const std::string& execution_provider) {
     return "cpu";
 }
 
+int recommended_cpu_intra_op_threads() noexcept {
+    const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    if (hw_threads >= 8) {
+        return std::max(1, hw_threads / 2);
+    }
+    return std::max(1, hw_threads - 1);
+}
+
+void configure_session_options(Ort::SessionOptions& opts, bool is_gpu_session) noexcept {
+    try {
+        opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        opts.EnableMemPattern();
+        opts.EnableCpuMemArena();
+        const int cpu_threads = recommended_cpu_intra_op_threads();
+        opts.SetIntraOpNumThreads(is_gpu_session ? std::min(4, cpu_threads) : cpu_threads);
+        opts.SetInterOpNumThreads(1);
+    } catch (...) {
+    }
+}
+
 bool append_gpu_execution_provider(
     Ort::SessionOptions& opts,
     const std::string& provider,

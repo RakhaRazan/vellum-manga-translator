@@ -24,29 +24,37 @@ struct StbiDeleter {
 using StbiPtr = std::unique_ptr<unsigned char, StbiDeleter>;
 
 // Bilinear resize of interleaved RGB uint8 image `(src_w, src_h)` -> `(dst_w, dst_h)`
-// using align_corners=false pixel-center mapping (matches PIL BILINEAR & cv2.INTER_LINEAR).
-inline std::vector<uint8_t> resize_rgb_bilinear(
+// into a caller-provided reusable buffer `dst` (avoids per-tile heap reallocations).
+inline void resize_rgb_bilinear_into(
     const uint8_t* src,
     int src_w,
     int src_h,
     int dst_w,
-    int dst_h) {
-    std::vector<uint8_t> dst(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 3ULL, 0);
+    int dst_h,
+    std::vector<uint8_t>& dst) {
+    const size_t dst_bytes = (dst_w > 0 && dst_h > 0)
+        ? (static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 3ULL)
+        : 0ULL;
+    dst.resize(dst_bytes);
     if (!src || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) {
-        return dst;
+        std::fill(dst.begin(), dst.end(), static_cast<uint8_t>(0));
+        return;
     }
 
     if (src_w == dst_w && src_h == dst_h) {
-        std::memcpy(dst.data(), src, dst.size());
-        return dst;
+        std::memcpy(dst.data(), src, dst_bytes);
+        return;
     }
 
     const float scale_x = static_cast<float>(src_w) / static_cast<float>(dst_w);
     const float scale_y = static_cast<float>(src_h) / static_cast<float>(dst_h);
 
-    std::vector<int> x0_lut(static_cast<size_t>(dst_w));
-    std::vector<int> x1_lut(static_cast<size_t>(dst_w));
-    std::vector<float> wx1_lut(static_cast<size_t>(dst_w));
+    thread_local std::vector<int> x0_lut;
+    thread_local std::vector<int> x1_lut;
+    thread_local std::vector<float> wx1_lut;
+    x0_lut.resize(static_cast<size_t>(dst_w));
+    x1_lut.resize(static_cast<size_t>(dst_w));
+    wx1_lut.resize(static_cast<size_t>(dst_w));
 
     const float max_sx = static_cast<float>(src_w - 1);
     const float max_sy = static_cast<float>(src_h - 1);
@@ -96,7 +104,18 @@ inline std::vector<uint8_t> resize_rgb_bilinear(
             }
         }
     }
+}
 
+// Bilinear resize of interleaved RGB uint8 image `(src_w, src_h)` -> `(dst_w, dst_h)`
+// using align_corners=false pixel-center mapping (matches PIL BILINEAR & cv2.INTER_LINEAR).
+inline std::vector<uint8_t> resize_rgb_bilinear(
+    const uint8_t* src,
+    int src_w,
+    int src_h,
+    int dst_w,
+    int dst_h) {
+    std::vector<uint8_t> dst;
+    resize_rgb_bilinear_into(src, src_w, src_h, dst_w, dst_h, dst);
     return dst;
 }
 

@@ -17,15 +17,19 @@
 #include <unordered_set>
 #include <vector>
 
+namespace mangaflow {
+std::pair<size_t, size_t> get_last_archive_import_stats() noexcept;
+}
+
 namespace mangaflow::routes {
 
 void register_projects_routes(httplib::Server& server, AppContext& ctx) {
-    (void)ctx;
     // Cached Images (`/api/cache/images/{image_id}.{ext}` and `/api/cache/images/{image_id}`)
     // -------------------------------------------------------------------------
 
-    auto serve_cached_image_ref = [](const std::string& ref, httplib::Response& res) {
+    auto serve_cached_image_ref = [&ctx](const std::string& ref, httplib::Response& res) {
         try {
+            ctx.wait_for_pending_image(ref);
             const fs::path path = resolve_cached_image_path(ref);
             const auto bytes = util::read_file_bytes(path);
             if (!bytes.has_value()) {
@@ -62,8 +66,9 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
         });
 
     // Lightweight JPEG thumbnails (`/api/cache/thumb/{id}?w=180`, clamped w in 64..320)
-    auto serve_cached_thumb = [](const std::string& ref, const httplib::Request& req, httplib::Response& res) {
+    auto serve_cached_thumb = [&ctx](const std::string& ref, const httplib::Request& req, httplib::Response& res) {
         try {
+            ctx.wait_for_pending_image(ref);
             int target_w = 180;
             if (req.has_param("w")) {
                 try {
@@ -101,7 +106,7 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
         });
 
     // Pin project images into `./projects_cache/<project_id>/` (exempt from 50,000-file LRU pruning)
-    auto handle_pin_project_cache = [](const httplib::Request& req, httplib::Response& res) {
+    auto handle_pin_project_cache = [&ctx](const httplib::Request& req, httplib::Response& res) {
         const json body = json::parse(req.body, nullptr, false);
         if (body.is_discarded() || !body.is_object()) {
             send_json(res, {{"detail", "Invalid JSON object for /api/projects_cache/pin."}}, 400);
@@ -143,6 +148,7 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
                 continue;
             }
             try {
+                ctx.wait_for_pending_image(ref);
                 const fs::path src = resolve_cached_image_path(ref);
                 const std::string fname = util::path_to_utf8(src.filename());
                 const fs::path dst = proj_dir / src.filename();
@@ -171,7 +177,8 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
     server.Post("/api/projects_cache/pin", handle_pin_project_cache);
 
     // Wipe unpinned `./cache/images/` files on user demand
-    server.Post("/api/cache/clear", [](const httplib::Request&, httplib::Response& res) {
+    server.Post("/api/cache/clear", [&ctx](const httplib::Request&, httplib::Response& res) {
+        ctx.clear_rgb_cache();
         const fs::path cache_dir = get_image_cache_dir();
         std::error_code ec;
         size_t deleted_files = 0;
@@ -751,6 +758,7 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
             } tmp_guard{tmp_archive};
 
             const auto extracted = extract_archive_pages_from_file(tmp_archive, cache_dir);
+            const auto [resized_pages, skipped_pages] = get_last_archive_import_stats();
 
             json pages_json = json::array();
             for (const auto& p : extracted) {
@@ -768,6 +776,8 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
             send_json(res, {
                 {"archive_name", archive_name},
                 {"total_pages", extracted.size()},
+                {"resized_pages", resized_pages},
+                {"skipped_pages", skipped_pages},
                 {"pages", std::move(pages_json)},
             });
         } catch (const ArchiveImportError& ex) {
@@ -798,6 +808,7 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
         try {
             const fs::path cache_dir = get_image_cache_dir();
             const auto extracted = extract_archive_pages_from_file(archive_path, cache_dir);
+            const auto [resized_pages, skipped_pages] = get_last_archive_import_stats();
             json pages_json = json::array();
             for (const auto& p : extracted) {
                 pages_json.push_back({
@@ -813,6 +824,8 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
             send_json(res, {
                 {"archive_name", util::path_to_utf8(archive_path.filename())},
                 {"total_pages", extracted.size()},
+                {"resized_pages", resized_pages},
+                {"skipped_pages", skipped_pages},
                 {"pages", std::move(pages_json)},
             });
         } catch (const ArchiveImportError& ex) {
@@ -1018,6 +1031,7 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
         }
 
         auto save_rgb_as_cached_png = [](const uint8_t* data, int dw, int dh) -> json {
+            stbi_write_png_compression_level = 1;
             std::vector<uint8_t> png_buf;
             auto write_cb = [](void* context, void* ptr, int size) {
                 auto* out = static_cast<std::vector<uint8_t>*>(context);

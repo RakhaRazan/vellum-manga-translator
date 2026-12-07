@@ -1629,7 +1629,7 @@ export default function TextSidebar({
                             });
                           }}
                           title="Revert to original AI translation"
-                          className="h-5 w-5 inline-flex items-center justify-center rounded-studio-sm hover:bg-studio-hover text-amber-400 hover:text-amber-300 cursor-pointer"
+                          className="h-5 w-5 inline-flex items-center justify-center rounded-studio-sm hover:bg-studio-hover text-studio-warning hover:opacity-80 cursor-pointer"
                         >
                           <RotateCcw className="h-3 w-3" />
                         </button>

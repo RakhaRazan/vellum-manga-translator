@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -14,10 +14,16 @@ import {
   Pause,
   Pencil,
   Play,
+  Sliders,
   Square,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
+import useEditorStore from '../store/useEditorStore.js';
+import { inspectUpscaleSource } from '../utils/pipelineApi.js';
+import { UPSCALE_PRESETS } from './settings/UpscaleTab.jsx';
 
 const STATUS_BADGES = {
   queued: 'border-studio-border bg-studio-surface text-studio-text-muted',
@@ -36,10 +42,12 @@ function stripArchiveExt(name) {
 
 export default function BatchQueueModal({
   isOpen,
+  batchMode = 'tl',
   isMinimized = false,
   onMinimize,
   onRestore,
   onClose,
+  onOpenUpscaleSettings,
   apiBaseUrl,
   queueItems,
   setQueueItems,
@@ -69,6 +77,77 @@ export default function BatchQueueModal({
 }) {
   const [profiles, setProfiles] = useState([]);
   const [busyAdd, setBusyAdd] = useState(false);
+  const backdropMouseDownRef = useRef(false);
+  const [sheetBusyId, setSheetBusyId] = useState(null);
+  const [sheetDoneId, setSheetDoneId] = useState(null);
+
+  const upscaleSummary = useMemo(() => {
+    if (!isUpscaleOnly) return null;
+    const completed = queueItems.filter((q) => q.status === 'done' && q.upscaleReport);
+    if (completed.length === 0) return null;
+    let totalPages = 0;
+    let skippedPages = 0;
+    let bwPages = 0;
+    let colorPages = 0;
+    let outputBytes = 0;
+    let elapsedMs = 0;
+    for (const q of completed) {
+      const r = q.upscaleReport;
+      totalPages += Number(r.totalPages || 0);
+      skippedPages += Number(r.skippedPages || 0);
+      bwPages += Number(r.bwPages || 0);
+      colorPages += Number(r.colorPages || 0);
+      outputBytes += Number(r.outputBytes || 0);
+      elapsedMs += Number(r.elapsedMs || 0);
+    }
+    const outputMb = (outputBytes / (1024 * 1024)).toFixed(1);
+    const avgMsPerPage = totalPages > 0 ? Math.round(elapsedMs / totalPages) : 0;
+    return {
+      volumes: completed.length,
+      totalPages,
+      skippedPages,
+      bwPages,
+      colorPages,
+      outputMb,
+      avgMsPerPage,
+    };
+  }, [isUpscaleOnly, queueItems]);
+
+  const handleGenerateComparisonSheet = async (item) => {
+    if (!item?.path || !item?.upscaleReport?.outputPath) return;
+    setSheetBusyId(item.id);
+    try {
+      const resp = await fetch(`${base}/api/upscale/comparison-sheet`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          input_path: item.path,
+          output_path: item.upscaleReport.outputPath,
+        }),
+      });
+      if (resp.ok) {
+        setSheetDoneId(item.id);
+        setTimeout(() => setSheetDoneId((cur) => (cur === item.id ? null : cur)), 3000);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setSheetBusyId(null);
+    }
+  };
+
+  const { upscalePreset, upscaleSmartSkip } = useEditorStore(
+    useShallow((s) => ({
+      upscalePreset: s.pipelineConfig.upscalePreset || 'commercial',
+      upscaleSmartSkip: s.pipelineConfig.upscaleSmartSkip !== false,
+    }))
+  );
+  const activePresetMeta = useMemo(
+    () => UPSCALE_PRESETS.find((p) => p.id === upscalePreset) || UPSCALE_PRESETS[1],
+    [upscalePreset]
+  );
+  const isUpscaleOnly = batchMode === 'upscale';
+  const isTlUpscale = batchMode === 'tl_upscale';
 
   const base = String(apiBaseUrl || '').replace(/\/+$/, '');
 
@@ -121,7 +200,19 @@ export default function BatchQueueModal({
         if (!raw?.path || existingPaths.has(raw.path)) continue;
         existingPaths.add(raw.path);
         const title = raw.name || raw.path.split(/[\\/]/).pop() || `Item_${i + 1}`;
-        const matchedSlug = await matchProfileForTitle(title);
+        const matchedSlug = isUpscaleOnly ? '' : await matchProfileForTitle(title);
+        let inspectInfo = null;
+        if (isUpscaleOnly) {
+          try {
+            inspectInfo = await inspectUpscaleSource(raw.path, {
+              apiBaseUrl: base,
+              preset: upscalePreset,
+              smartSkip: upscaleSmartSkip,
+            });
+          } catch {
+            inspectInfo = null;
+          }
+        }
         const uid = `q_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`;
         newOnes.push({
           id: uid,
@@ -130,7 +221,8 @@ export default function BatchQueueModal({
           name: title,
           stem: stripArchiveExt(title),
           path: raw.path,
-          pageCount: raw.page_count ?? null,
+          pageCount: inspectInfo?.page_count ?? raw.page_count ?? null,
+          inspectInfo,
           profileSlug: matchedSlug,
           status: 'queued',
           progressText: 'Queued',
@@ -143,7 +235,7 @@ export default function BatchQueueModal({
         setQueueItems((prev) => [...prev, ...newOnes]);
       }
     },
-    [queueItems, matchProfileForTitle, setQueueItems]
+    [queueItems, matchProfileForTitle, setQueueItems, isUpscaleOnly, base, upscalePreset, upscaleSmartSkip]
   );
 
   const pickPaths = async (mode, title) => {
@@ -296,14 +388,17 @@ export default function BatchQueueModal({
   const handleClickStartQueue = async () => {
     if (!canStartQueue) return;
     const selectedIdList = checkedItems.map((q) => q.id);
-    if (runMode === 'auto_export' && !outputDir.trim()) {
-      const paths = await pickPaths('folder', 'Select Auto-Export Output Folder');
+    if ((runMode === 'auto_export' || isUpscaleOnly) && !outputDir.trim()) {
+      const paths = await pickPaths(
+        'folder',
+        isUpscaleOnly ? 'Select Upscaled Output Folder' : 'Select Auto-Export Output Folder'
+      );
       if (!paths[0]) return; // user cancelled cleanly
       setOutputDir(paths[0]);
-      onStartQueue?.(profiles, selectedIdList, paths[0]);
+      onStartQueue?.(profiles, selectedIdList, paths[0], batchMode);
       return;
     }
-    onStartQueue?.(profiles, selectedIdList);
+    onStartQueue?.(profiles, selectedIdList, null, batchMode);
   };
 
   useEffect(() => {
@@ -442,22 +537,58 @@ export default function BatchQueueModal({
         className={`fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 ${
           isMinimized ? 'hidden' : ''
         }`}
-        onClick={() => (isQueueRunning ? onMinimize?.() : onClose?.())}
+        onMouseDown={(e) => {
+          backdropMouseDownRef.current = e.target === e.currentTarget;
+        }}
+        onClick={(e) => {
+          if (backdropMouseDownRef.current && e.target === e.currentTarget) {
+            if (isQueueRunning) onMinimize?.();
+            else onClose?.();
+          }
+          backdropMouseDownRef.current = false;
+        }}
       >
         <div
           className="w-full max-w-5xl max-h-[88vh] flex flex-col rounded-studio-md border border-studio-border bg-studio-panel shadow-2xl overflow-hidden"
           onClick={(e) => e.stopPropagation()}
         >
           {/* Header */}
-          <div className="px-4 py-3 border-b border-studio-border flex items-center justify-between shrink-0">
-            <div className="flex items-center gap-2">
-              <Layers className="h-4 w-4 text-studio-accent" />
-              <div>
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-studio-text">
-                  Batch Series Queue (Multi-Manga Editable & Overnight Pipeline)
-                </h2>
-                <p className="text-[11px] text-studio-text-muted">
-                  Queue multiple .cbz archives or folders, process 1-by-1, edit any title in Vellum, and batch-export to .cbz / .pdf.
+          <div className="px-4 py-3 border-b border-studio-border flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              {isUpscaleOnly ? (
+                <Wand2 className="h-4 w-4 text-studio-accent shrink-0" />
+              ) : (
+                <Layers className="h-4 w-4 text-studio-accent shrink-0" />
+              )}
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-studio-text">
+                    {isUpscaleOnly
+                      ? 'Batch Series Upscaling (Upscale Only)'
+                      : isTlUpscale
+                      ? 'Batch Series Queue (TL + Upscale)'
+                      : 'Batch Series Queue (TL Only)'}
+                  </h2>
+                  {(isTlUpscale || isUpscaleOnly) && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenUpscaleSettings?.()}
+                      title="Open Settings → 07 Upscale"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-studio-sm border border-studio-accent/40 bg-studio-accent/10 text-[10px] font-mono text-studio-accent hover:bg-studio-accent/20 cursor-pointer"
+                    >
+                      <Sliders className="h-2.5 w-2.5" />
+                      <span>
+                        {activePresetMeta.label} · {activePresetMeta.dims.split(' ')[0]}
+                      </span>
+                    </button>
+                  )}
+                </div>
+                <p className="text-[11px] text-studio-text-muted truncate">
+                  {isUpscaleOnly
+                    ? 'Zero-cache streaming ONNX archive upscaler (works offline without LLM).'
+                    : isTlUpscale
+                    ? 'Translates each title completely, unloads TL VRAM, then stream-upscales & exports vector-sharp pages.'
+                    : 'Queue multiple .cbz archives or folders, process 1-by-1, edit any title in Vellum, and batch-export to .cbz / .pdf.'}
                 </p>
               </div>
             </div>
@@ -529,8 +660,25 @@ export default function BatchQueueModal({
             </div>
           </div>
 
+          {/* [H] Remaster Summary Banner (Upscale Only) */}
+          {upscaleSummary && (
+            <div className="rounded-studio border border-studio-success/40 bg-studio-success/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="font-semibold text-studio-success">
+                Remaster Summary ({upscaleSummary.volumes} {upscaleSummary.volumes === 1 ? 'volume' : 'volumes'})
+              </div>
+              <div className="flex flex-wrap items-center gap-3 font-mono text-[10px] text-studio-text">
+                <span>Pages: <strong>{upscaleSummary.totalPages}</strong></span>
+                <span>Smart Skip: <strong>{upscaleSummary.skippedPages}</strong></span>
+                <span>B&amp;W / Color: <strong>{upscaleSummary.bwPages}</strong> / <strong>{upscaleSummary.colorPages}</strong></span>
+                <span>Output: <strong>{upscaleSummary.outputMb} MB</strong></span>
+                <span>Avg: <strong>{upscaleSummary.avgMsPerPage} ms/p</strong></span>
+              </div>
+            </div>
+          )}
+
           {/* Run Mode + Export Format Segmented Controls */}
           <div className="flex flex-wrap items-center gap-3">
+            {!isUpscaleOnly && (
             <div className="flex items-center gap-1.5">
               <span className="text-[11px] text-studio-text-secondary shrink-0">
                 Run Mode:
@@ -556,6 +704,7 @@ export default function BatchQueueModal({
                 ))}
               </div>
             </div>
+            )}
 
             <div className="flex items-center gap-1.5">
               <span className="text-[11px] text-studio-text-secondary shrink-0">
@@ -738,45 +887,89 @@ export default function BatchQueueModal({
                           OPEN
                         </span>
                       )}
+                      {(item.resizedPages > 0 || item.skippedPages > 0) && (
+                        <span
+                          title={`${item.resizedPages || 0} oversized page(s) auto-scaled, ${item.skippedPages || 0} corrupt page(s) skipped`}
+                          className="rounded bg-amber-500/15 text-amber-400 border border-amber-500/30 px-1 py-0.2 text-[9px] font-mono shrink-0"
+                        >
+                          {item.resizedPages > 0 ? `${item.resizedPages} scaled` : ''}
+                          {item.resizedPages > 0 && item.skippedPages > 0 ? ' · ' : ''}
+                          {item.skippedPages > 0 ? `${item.skippedPages} skipped` : ''}
+                        </span>
+                      )}
                     </div>
                     <div className="text-[10px] text-studio-text-muted truncate font-mono">
                       {item.path}
                     </div>
+                    {item.status === 'done' && item.mvbStats?.target_mb > 0 && (
+                      <div className="text-[10px] font-mono text-studio-accent truncate">
+                        MVB {item.mvbStats.target_mb} MB → Final: {item.mvbStats.final_mb} MB ({item.mvbStats.full_quality_pages} full quality · {item.mvbStats.tuned_pages} auto-tuned · {item.mvbStats.resized_pages} resized)
+                      </div>
+                    )}
                   </div>
 
-                  {/* Per-Row Profile Selector */}
-                  <select
-                    value={item.profileSlug || ''}
-                    disabled={isQueueRunning}
-                    onChange={(e) => {
-                      const nextSlug = e.target.value;
-                      setQueueItems((prev) =>
-                        prev.map((q) => (q.id === item.id ? { ...q, profileSlug: nextSlug } : q))
-                      );
-                    }}
-                    className="studio-input h-6 px-1.5 text-[11px] w-36 shrink-0 cursor-pointer"
-                    title="Series Profile for this title"
-                  >
-                    <option value="">No Profile</option>
-                    {profiles.map((p) => (
-                      <option key={p.slug} value={p.slug}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
+                  {/* Per-Row Profile Selector (hidden in Upscale Only mode) */}
+                  {!isUpscaleOnly ? (
+                    <select
+                      value={item.profileSlug || ''}
+                      disabled={isQueueRunning}
+                      onChange={(e) => {
+                        const nextSlug = e.target.value;
+                        setQueueItems((prev) =>
+                          prev.map((q) => (q.id === item.id ? { ...q, profileSlug: nextSlug } : q))
+                        );
+                      }}
+                      className="studio-input h-6 px-1.5 text-[11px] w-36 shrink-0 cursor-pointer"
+                      title="Series Profile for this title"
+                    >
+                      <option value="">No Profile</option>
+                      {profiles.map((p) => (
+                        <option key={p.slug} value={p.slug}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : item.inspectInfo ? (
+                    item.inspectInfo.would_skip_all ? (
+                      <span className="rounded-studio-sm border border-studio-success/40 bg-studio-success/10 px-2 py-0.5 font-mono text-[10px] text-studio-success shrink-0">
+                        Auto-Skip
+                      </span>
+                    ) : (
+                      <span className="font-mono text-[10px] text-studio-text-secondary shrink-0">
+                        {item.inspectInfo.median_width}×{item.inspectInfo.median_height} →{' '}
+                        {item.inspectInfo.target_width}×{item.inspectInfo.target_height}
+                      </span>
+                    )
+                  ) : null}
 
                   {/* Status Badge */}
                   <span
                     title={item.error || item.progressText}
-                    className={`rounded-studio-sm border px-2 py-0.5 font-mono text-[10px] shrink-0 max-w-[140px] truncate ${
+                    className={`rounded-studio-sm border px-2 py-0.5 font-mono text-[10px] shrink-0 max-w-[180px] truncate ${
                       STATUS_BADGES[item.status] || STATUS_BADGES.queued
                     }`}
                   >
                     {item.progressText || item.status}
                   </span>
 
-                  {/* Per-Row Edit Button */}
-                  {!isQueueRunning && (
+                  {/* Per-Row 2x2 Comparison Sheet Button (Upscale Only, completed rows) */}
+                  {!isQueueRunning && isUpscaleOnly && item.status === 'done' && item.upscaleReport?.outputPath && (
+                    <button
+                      type="button"
+                      disabled={sheetBusyId === item.id}
+                      onClick={() => handleGenerateComparisonSheet(item)}
+                      className="studio-btn h-6 px-2 text-[10px] font-medium shrink-0 inline-flex items-center gap-1 cursor-pointer"
+                      title="Generate 2x2 Before/After Comparison Sheet PNG next to output archive"
+                    >
+                      {sheetBusyId === item.id ? (
+                        <Loader2 className="h-3 w-3 animate-spin text-studio-accent" />
+                      ) : null}
+                      <span>{sheetDoneId === item.id ? 'Opened 2×2' : '2×2 Sheet'}</span>
+                    </button>
+                  )}
+
+                  {/* Per-Row Edit Button (hidden in Upscale Only mode) */}
+                  {!isQueueRunning && !isUpscaleOnly && (
                     <button
                       type="button"
                       onClick={() => onEditItem?.(item, profiles)}

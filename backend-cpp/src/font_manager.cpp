@@ -1420,7 +1420,10 @@ json FontManager::download_catalog_fonts(
     if (manifest_changed) {
         try {
             save_downloaded_manifest(manifest);
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[Vellum][FontManager] Failed to save font manifest: %s\n", ex.what());
         } catch (...) {
+            std::fprintf(stderr, "[Vellum][FontManager] Unknown error saving font manifest.\n");
         }
     }
 

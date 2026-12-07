@@ -108,6 +108,7 @@ export function resolveImageSrc(src, apiBaseUrl = DEFAULT_API_BASE_URL) {
 export function pickInpaintedSrc(page, apiBaseUrl = DEFAULT_API_BASE_URL) {
   if (!page) return null;
   const candidates = [
+    page.upscaledCleanUrl,
     page.cleanedImageUrl,
     page.inpaintedImageUrl,
     page.inpaintedUrl,
@@ -258,7 +259,14 @@ function useMaskOverlayCanvas(maskSrc, maskImg) {
       ctx.putImageData(imageData, 0, 0);
       if (MASK_CANVAS_CACHE.size >= MAX_MASK_CACHE_ENTRIES) {
         const oldestKey = MASK_CANVAS_CACHE.keys().next().value;
-        if (oldestKey) MASK_CANVAS_CACHE.delete(oldestKey);
+        if (oldestKey) {
+          const evicted = MASK_CANVAS_CACHE.get(oldestKey);
+          if (evicted) {
+            evicted.width = 0;
+            evicted.height = 0;
+          }
+          MASK_CANVAS_CACHE.delete(oldestKey);
+        }
       }
       MASK_CANVAS_CACHE.set(maskSrc, offscreen);
       return offscreen;
@@ -1588,7 +1596,7 @@ const MemoTextNode = React.memo(
           opacity={groupAlpha}
           listening={false}
           clipFunc={(ctx) => {
-            const margin = 3;
+            const margin = 2.5;
             const poly = Array.isArray(block?.room_polygon) && block.room_polygon.length >= 3
               ? block.room_polygon
               : null;
@@ -2227,6 +2235,10 @@ const MangaCanvas = forwardRef(function MangaCanvas(
     () => resolveImageSrc(page?.originalUrl, apiBaseUrl),
     [page?.originalUrl, apiBaseUrl]
   );
+  const preUpscaleSrc = useMemo(
+    () => resolveImageSrc(page?.preUpscaleUrl, apiBaseUrl),
+    [page?.preUpscaleUrl, apiBaseUrl]
+  );
   const maskSrc = useMemo(
     () => resolveImageSrc(page?.maskUrl, apiBaseUrl),
     [page?.maskUrl, apiBaseUrl]
@@ -2234,6 +2246,7 @@ const MangaCanvas = forwardRef(function MangaCanvas(
 
   const inpaintedImageEl = useLoadedImage(inpaintedSrc);
   const rawOriginalImageEl = useLoadedImage(originalSrc);
+  const preUpscaleImageEl = useLoadedImage(preUpscaleSrc);
   const maskImgEl = useLoadedImage(maskSrc);
   const maskOverlayCanvas = useMaskOverlayCanvas(maskSrc, maskImgEl);
 
@@ -2258,14 +2271,19 @@ const MangaCanvas = forwardRef(function MangaCanvas(
   const isHoldComparing =
     isHoldComparingLocal || Boolean(viewLayers.compareOriginal);
   const isSplitCompare = Boolean(viewLayers.splitCompare) && !isHoldComparing;
+  const splitLeftImageEl =
+    isSplitCompare && page?.upscaledCleanUrl && preUpscaleImageEl
+      ? preUpscaleImageEl
+      : rawOriginalImageEl;
 
   const showOriginalLayer =
-    Boolean(rawOriginalImageEl) &&
+    Boolean(splitLeftImageEl) &&
     (isHoldComparing || isSplitCompare || Boolean(viewLayers.original));
   const showInpaintedLayer =
     !isHoldComparing &&
     Boolean(inpaintedImageEl) &&
-    Boolean(viewLayers.inpainted);
+    (Boolean(viewLayers.inpainted) ||
+      (isSplitCompare && Boolean(page?.upscaledCleanUrl)));
   const showMaskLayer = !isHoldComparing && Boolean(viewLayers.mask);
   const showTextLayer = !isHoldComparing && Boolean(viewLayers.text);
   const showBoxesLayer = !isHoldComparing && Boolean(viewLayers.boxes);
@@ -3573,8 +3591,24 @@ const MangaCanvas = forwardRef(function MangaCanvas(
             outCtx.drawImage(exportBaseImage, 0, 0, imgW, imgH);
             patchCtx.drawImage(canvasEl, x1, y1, roiW, roiH, 0, 0, roiW, roiH);
             patchCtx.globalCompositeOperation = 'source-in';
-            patchCtx.drawImage(rawOriginalImageEl, x1, y1, roiW, roiH, 0, 0, roiW, roiH);
+            const srcScaleX =
+              (rawOriginalImageEl.naturalWidth || imgW) / Math.max(1, imgW);
+            const srcScaleY =
+              (rawOriginalImageEl.naturalHeight || imgH) / Math.max(1, imgH);
+            patchCtx.drawImage(
+              rawOriginalImageEl,
+              x1 * srcScaleX,
+              y1 * srcScaleY,
+              roiW * srcScaleX,
+              roiH * srcScaleY,
+              0,
+              0,
+              roiW,
+              roiH
+            );
             outCtx.drawImage(patchCanvas, x1, y1);
+            patchCanvas.width = 0;
+            patchCanvas.height = 0;
 
             const ctx = canvasEl.getContext('2d');
             ctx?.clearRect(0, 0, canvasEl.width, canvasEl.height);
@@ -3582,11 +3616,14 @@ const MangaCanvas = forwardRef(function MangaCanvas(
 
             outCanvas.toBlob(async (blob) => {
               const nextUrl = blob ? URL.createObjectURL(blob) : outCanvas.toDataURL('image/png');
+              outCanvas.width = 0;
+              outCanvas.height = 0;
               if (!nextUrl) return;
               await loadImageElement(nextUrl);
               updatePage(
                 activePg.id,
                 {
+                  ...(activePg.upscaledCleanUrl ? { upscaledCleanUrl: nextUrl } : {}),
                   cleanedImageUrl: nextUrl,
                   inpaintedImageUrl: nextUrl,
                   inpaintedUrl: nextUrl,
@@ -3631,6 +3668,8 @@ const MangaCanvas = forwardRef(function MangaCanvas(
             tctx.drawImage(exportBaseImage, 0, 0, imgW, imgH);
             imageRef = tmp.toDataURL('image/png');
           }
+          tmp.width = 0;
+          tmp.height = 0;
         }
 
         if (imageRef) {
@@ -3668,6 +3707,7 @@ const MangaCanvas = forwardRef(function MangaCanvas(
               updatePage(
                 activePg.id,
                 {
+                  ...(activePg.upscaledCleanUrl ? { upscaledCleanUrl: nextUrl } : {}),
                   cleanedImageUrl: nextUrl,
                   inpaintedImageUrl: nextUrl,
                   inpaintedUrl: nextUrl,
@@ -4014,7 +4054,7 @@ const MangaCanvas = forwardRef(function MangaCanvas(
     >
       {/* File Drag & Drop Overlay */}
       {isDraggingFileOver && (
-        <div className="absolute inset-4 z-40 rounded-studio-md border-2 border-dashed border-studio-accent bg-studio-panel/90 backdrop-blur-sm flex flex-col items-center justify-center gap-3 pointer-events-none">
+        <div className="absolute inset-4 z-40 rounded-studio-md border-2 border-dashed border-studio-accent bg-studio-panel/95 flex flex-col items-center justify-center gap-3 pointer-events-none">
           <FileImage className="h-10 w-10 text-studio-accent animate-bounce" />
           <p className="text-xs font-semibold text-studio-text">
             Drop Comic Page(s), Folder, or .cbz / .zip to Import
@@ -4122,11 +4162,11 @@ const MangaCanvas = forwardRef(function MangaCanvas(
               />
             )}
 
-            {/* Original Raw Comic Page */}
-            {rawOriginalImageEl && showOriginalLayer && (
+            {/* Original Raw Comic Page (or Pre-Upscale Base in Split-Curtain Upscale Compare) */}
+            {splitLeftImageEl && showOriginalLayer && (
               <KonvaImage
                 name="original-comic-image"
-                image={rawOriginalImageEl}
+                image={splitLeftImageEl}
                 x={0}
                 y={0}
                 width={imageWidth}
@@ -4425,7 +4465,7 @@ const MangaCanvas = forwardRef(function MangaCanvas(
 
       {/* Floating Top-Left Canvas Tool & Undo/Redo Strip */}
       {hasRenderablePage && (
-        <div className="absolute top-3 left-3 z-20 flex items-center gap-1 rounded-studio border border-studio-border bg-studio-panel/95 backdrop-blur-sm p-1 shadow-lg">
+        <div className="absolute top-3 left-3 z-20 flex items-center gap-1 rounded-studio border border-studio-border bg-studio-panel/95 p-1 shadow-lg">
           {/* Canvas Tools: Select (V), Pan (H), Draw Text Box */}
           <div
             className="inline-flex items-center gap-0.5"
@@ -4600,7 +4640,7 @@ const MangaCanvas = forwardRef(function MangaCanvas(
       {/* Floating Top-Right Layer Visibility Toggle Strip (Synced with useEditorStore.viewLayers) */}
       {hasRenderablePage && (
         <div
-          className="absolute top-3 right-3 z-20 flex items-center gap-0.5 rounded-studio border border-studio-border bg-studio-panel/95 backdrop-blur-sm p-1 shadow-lg"
+          className="absolute top-3 right-3 z-20 flex items-center gap-0.5 rounded-studio border border-studio-border bg-studio-panel/95 p-1 shadow-lg"
           role="group"
           aria-label="Canvas Layer Toggles"
         >
@@ -4630,7 +4670,7 @@ const MangaCanvas = forwardRef(function MangaCanvas(
       {/* Active Hold-Compare Banner */}
       {page && isHoldComparing && (
         <div className="absolute top-12 left-1/2 -translate-x-1/2 z-30 pointer-events-none">
-          <div className="inline-flex items-center gap-2 rounded-studio border border-studio-accent/50 bg-studio-panel/95 backdrop-blur-md px-3.5 py-1 text-xs font-semibold text-studio-accent shadow-lg">
+          <div className="inline-flex items-center gap-2 rounded-studio border border-studio-accent/50 bg-studio-panel/95 px-3.5 py-1 text-xs font-semibold text-studio-accent shadow-lg">
             <Eye className="h-3.5 w-3.5" />
             <span>Comparing Original Raw Page (Release to return)</span>
           </div>
@@ -4667,7 +4707,7 @@ const MangaCanvas = forwardRef(function MangaCanvas(
 
       {/* Floating Bottom HUD: Hold Compare + Split-Curtain Compare + Smooth Zoom + Telemetry */}
       {hasRenderablePage && (
-        <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 rounded-studio border border-studio-border bg-studio-panel/95 backdrop-blur-md px-2 py-1 shadow-xl">
+        <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 rounded-studio border border-studio-border bg-studio-panel/95 px-2 py-1 shadow-xl">
           {/* Hold to Compare Original */}
           <button
             type="button"

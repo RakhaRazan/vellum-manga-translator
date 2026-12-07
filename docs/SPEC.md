@@ -1,16 +1,17 @@
-# Vellum Comic Translator - System Specification (v3.1.0 Native C++17)
+# Vellum Comic Translator - System Specification (v3.2.0 Native C++17)
 
 ## 1. Overview & Project Vision
 
 This project is a high-performance, local-first, offline-capable desktop application for translating Japanese Manga (`ja`), Korean Manhwa (`ko`), and Chinese Manhua (`zh`) into Indonesian (`id`) or English (`en`).
 
-### Key Principles (v3.1.0 Native C++17 Architecture)
-- **100% Native C++17 & Offline-First**: Zero Python runtime dependency. All computer vision, OCR, and inpainting models execute directly inside the native process via the official ONNX Runtime C++ API (`onnxruntime_cxx_api.h`).
-- **Smart Hybrid Hardware Routing (`CUDAExecutionProvider` → `DmlExecutionProvider` → `CPUExecutionProvider`)**: In default `"hybrid"` mode, heavy 2D spatial vision models (Detector Engine v2 & LaMa/AOT Inpainting) run on the GPU while lightweight/autoregressive OCR (`Manga OCR`, `Baberu OCR`, `RapidOCR`) runs on CPU AVX2—saving ~650 MB VRAM for local LLMs in LM Studio. Also supports `"force_gpu"` and `"cpu_only"` modes.
-- **100% Portable Relative Paths**: All runtime directories (`./models/`, `./fonts/`, `./cache/`, `./projects_cache/`, and `./settings.json`) resolve relative to the portable application root via `util::get_portable_root_dir()`.
+### Key Principles (v3.2.0 Native C++17 Architecture)
+- **100% Native C++17 & Offline-First**: Zero Python runtime dependency. All computer vision, OCR, inpainting, and AI upscaling models execute directly inside the native process via the official ONNX Runtime C++ API (`onnxruntime_cxx_api.h`).
+- **Smart Hybrid Hardware Routing (`CUDAExecutionProvider` → `DmlExecutionProvider` → `CPUExecutionProvider`)**: In default `"hybrid"` mode, heavy 2D spatial vision models (Detector Engine v2, LaMa/AOT Inpainting, and AI Upscaler Studio) run on the GPU while lightweight/autoregressive OCR (`Manga OCR`, `Baberu OCR`, `RapidOCR`) runs on CPU AVX2—saving ~650 MB VRAM for local LLMs in LM Studio. Also supports `"force_gpu"` and `"cpu_only"` modes, with an **Idle VRAM Watchdog (180s)** that unloads unused GPU sessions so resting VRAM drops back to `~0 MB`.
+- **100% Portable Relative Paths & Per-Model Subfolders**: All runtime directories (`./models/<model-name>/`, `./models/upscale/`, `./fonts/`, `./cache/`, `./projects_cache/`, and `./settings.json`) resolve relative to the portable application root via `util::get_portable_root_dir()` (with `%LOCALAPPDATA%\Vellum` fallback if extracted to a read-only directory).
 - **Detector Engine v2 (`backend-cpp/src/detector/`)**: Supports `Vellum YOLO11m-Seg` (9-class FP16 GPU & INT8 CPU) and `ComicTextDetector` with Adaptive Tiling (`SAHI + WBF`) for tall Webtoons, interior mask-inscribed `safe_bbox`, IoA panel association, SFX suppression, and cycle-safe DAG topological reading order (`RTL` / `LTR`).
-- **Multi-Engine OCR & Text-Stroke-Only Inpainting**: Routes across `Manga OCR` (JA), `Baberu OCR` (JA/ZH/EN), `Hayai OCR` (JA/ZH/KO/EN), `RapidOCR PP-OCRv4` (KO/ZH), and `PaddleOCR-VL 1.6` (GGUF VLM). Inpainting (`LaMa Manga`, `AOT Inpainting`, `FLUX.2 Klein`, `RORem Mixed`) erases only the `3px`-eroded interior text-stroke mask so speech bubble borders remain intact.
-- **10,000-Page Single-Volume Endurance & 64-Bit ZIP64 (`>4 GB`) I/O**: Supports 64-bit disk-backed `.cbz` import (`mz_zip_reader_init_cfile`, `POST /api/import/archive-path`, up to `25,000` pages / `32 GiB`), explicit **ZIP64 (`>4 GB`)** `.cbz` export (`mz_zip_writer_init_cfile_v2` with `MZ_ZIP_FLAG_WRITE_ZIP64`), 10 GB-guarded PDF 1.4 streaming export, `50,000`-file image cache with auto-pinned `./projects_cache/<project_id>/`, and polygon-stripped disk-backed autosave (`./projects_cache/autosave.vellum.json`).
+- **Multi-Engine OCR, Text-Stroke-Only Inpainting & Accelerated I/O**: Routes across `Manga OCR` (JA), `Baberu OCR` (JA/ZH/EN), `Hayai OCR` (JA/ZH/KO/EN), `RapidOCR PP-OCRv4` (KO/ZH), and `PaddleOCR-VL 1.6` (GGUF VLM), accelerated by CUDA `Ort::IoBinding`, cross-page `Stage-First` OCR batching (`/api/stage/ocr-batch`), and non-blocking `AsyncPngWriter` (atomic `.tmp` + rename). Inpainting (`LaMa Manga`, `AOT Inpainting`, `FLUX.2 Klein`, `RORem Mixed`) erases only the `3px`-eroded interior text-stroke mask so speech bubble borders remain intact.
+- **AI Upscaler Studio (`07 Upscale`) & 0-VRAM Scan Restoration**: Dual-slot smart routing (`Ani4Kv2 2x` for B&W manga, `RealESRGAN x4plus Anime 6B` for color covers/illustrations, plus custom `.onnx` in `./models/upscale/`), 4 commercial remaster presets (`Compact`, `Commercial`, `Collector`, `Archival`), and `< 15 ms`/page 0-VRAM CPU scan restoration (Auto-Levels & Paper De-Yellowing, Vintage De-Moiré, Auto-Crop Scanner Borders).
+- **Global Max Volume Budget (`MVB v2` · 0–100,000 MB) & 10,000-Page Endurance**: Format-preserving rate controller with running surplus byte pool across Batch Upscaling, Batch Series Queue, and Manual `.cbz`/`.pdf` exports. Supports 64-bit disk-backed `.cbz` import (`mz_zip_reader_init_cfile`, up to `25,000` pages / `32 GiB`), explicit **ZIP64 (`>4 GB`)** `.cbz` export (`mz_zip_writer_init_cfile_v2` with `MZ_ZIP_FLAG_WRITE_ZIP64`), 10 GB-guarded PDF 1.4 streaming export, `50,000`-file image cache, and polygon-stripped disk-backed autosave (`./projects_cache/autosave.vellum.json`).
 
 ---
 
@@ -73,7 +74,7 @@ Each stage runs sequentially with lazy initialization and immediate session unlo
        │
        ▼
 [Stage 1: YOLO11m-Seg / ComicTextDetector (ONNX Runtime C++)] ─── POST /api/stage/detect
-  • Lazy-loads models/vellum-det-yolo11m-seg-1024-fp16.onnx or comictextdetector.pt.onnx (CUDA -> DirectML -> CPU)
+  • Lazy-loads models/vellum-det-yolo11m-seg-1024-fp16/vellum-det-yolo11m-seg-1024-fp16.onnx or comic-text-detector/comictextdetector.pt.onnx (CUDA -> DirectML -> CPU)
   • Outputs reading-order sorted bboxes (`rtl` for ja; `ltr` for ko/zh) + cached binary mask PNG
   • Immediately resets Detector ONNX Runtime session
        │
@@ -85,7 +86,7 @@ Each stage runs sequentially with lazy initialization and immediate session unlo
        │
        ▼
 [Stage 3: Tile-Based LaMa Inpainter (ONNX Runtime C++)] ──── POST /api/stage/inpaint
-  • Lazy-loads models/lama_manga.onnx or lama_fp32.onnx (512x512 ROI tiles, CUDA -> DirectML -> CPU)
+  • Lazy-loads models/lama-manga/lama_manga.onnx or lama-fp32/lama_fp32.onnx (512x512 ROI tiles, CUDA -> DirectML -> CPU)
   • Saves lossless PNG to local temp/cache -> returns `/api/cache/images/{id}.png`
   • Immediately resets LaMa ONNX Runtime session
        │

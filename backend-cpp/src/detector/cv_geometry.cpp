@@ -1,5 +1,6 @@
 #include "cv_geometry.hpp"
 #include "cv_typography.hpp"
+#include "geometry_postproc.hpp"
 #include "math_det_ops.hpp"
 
 #include <algorithm>
@@ -1546,6 +1547,709 @@ void assignSpeakerClusters(
     const std::vector<PanelDetection>& panels) {
     (void)detections;
     (void)panels;
+}
+
+namespace {
+
+bool isContainerBubbleClass(ClassId cid) noexcept {
+    return cid == ClassId::SpeechBubble ||
+           cid == ClassId::ThoughtBubble ||
+           cid == ClassId::ShoutBubble ||
+           cid == ClassId::NarrationBox;
+}
+
+struct InkCluster {
+    std::vector<std::array<int, 2>> pixels;  // page coordinates
+    int x1 = 0, y1 = 0, x2 = 0, y2 = 0;      // page coordinates
+    float cx = 0.0f, cy = 0.0f;
+};
+
+bool hasDarkWallOnBresenham(
+    const uint8_t* rgb_data,
+    int page_w,
+    int page_h,
+    int x0, int y0,
+    int x1, int y1,
+    const InkCluster& c1,
+    const InkCluster& c2) noexcept {
+    if (!rgb_data || page_w <= 0 || page_h <= 0) return false;
+
+    auto insideBox = [](int x, int y, const InkCluster& c) noexcept {
+        return x >= c.x1 - 2 && x <= c.x2 + 2 && y >= c.y1 - 2 && y <= c.y2 + 2;
+    };
+
+    int dx = std::abs(x1 - x0);
+    int dy = std::abs(y1 - y0);
+    int sx = (x0 < x1) ? 1 : -1;
+    int sy = (y0 < y1) ? 1 : -1;
+    int err = dx - dy;
+
+    int x = x0;
+    int y = y0;
+    int dark_run = 0;
+    const int max_steps = dx + dy + 2;
+    for (int step = 0; step < max_steps; ++step) {
+        if (x >= 0 && x < page_w && y >= 0 && y < page_h) {
+            if (!insideBox(x, y, c1) && !insideBox(x, y, c2)) {
+                const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(page_w) +
+                                    static_cast<size_t>(x)) * 3ULL;
+                const uint8_t lum = rgbToLuma(rgb_data[off], rgb_data[off + 1], rgb_data[off + 2]);
+                if (lum < 110) {
+                    ++dark_run;
+                    if (dark_run >= 2) return true;
+                } else {
+                    dark_run = 0;
+                }
+            } else {
+                dark_run = 0;
+            }
+        }
+        if (x == x1 && y == y1) break;
+        const int e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x += sx; }
+        if (e2 < dx)  { err += dx; y += sy; }
+    }
+    return false;
+}
+
+BubbleDetection buildChildFromMask(
+    const BubbleDetection& parent,
+    const std::vector<uint8_t>& full_local_mask,
+    int mw,
+    int mh,
+    int off_x,
+    int off_y,
+    int page_w,
+    int page_h,
+    int new_id) {
+    int min_x = mw, min_y = mh, max_x = -1, max_y = -1;
+    double area_px = 0.0;
+    for (int y = 0; y < mh; ++y) {
+        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(mw);
+        for (int x = 0; x < mw; ++x) {
+            if (full_local_mask[row + static_cast<size_t>(x)] != 0) {
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+                area_px += 1.0;
+            }
+        }
+    }
+
+    BubbleDetection child = parent;
+    child.id = new_id;
+    if (max_x < min_x || max_y < min_y || area_px < 16.0) {
+        child.mask.data.clear();
+        child.mask.width = 0;
+        child.mask.height = 0;
+        child.mask.area_px = 0.0;
+        return child;
+    }
+
+    const int cw = max_x - min_x + 1;
+    const int ch = max_y - min_y + 1;
+    child.mask.offset_x = off_x + min_x;
+    child.mask.offset_y = off_y + min_y;
+    child.mask.width = cw;
+    child.mask.height = ch;
+    child.mask.area_px = area_px;
+    child.mask.data.assign(static_cast<size_t>(cw) * static_cast<size_t>(ch), 0);
+    for (int y = 0; y < ch; ++y) {
+        const size_t srow = static_cast<size_t>(min_y + y) * static_cast<size_t>(mw);
+        const size_t drow = static_cast<size_t>(y) * static_cast<size_t>(cw);
+        for (int x = 0; x < cw; ++x) {
+            if (full_local_mask[srow + static_cast<size_t>(min_x + x)] != 0) {
+                child.mask.data[drow + static_cast<size_t>(x)] = 255;
+            }
+        }
+    }
+
+    child.bbox = BBox{
+        static_cast<float>(child.mask.offset_x),
+        static_cast<float>(child.mask.offset_y),
+        static_cast<float>(child.mask.offset_x + cw),
+        static_cast<float>(child.mask.offset_y + ch)
+    };
+    if (page_w > 0 && page_h > 0) {
+        child.bbox_norm = BBox{
+            child.bbox.x1 / static_cast<float>(page_w),
+            child.bbox.y1 / static_cast<float>(page_h),
+            child.bbox.x2 / static_cast<float>(page_w),
+            child.bbox.y2 / static_cast<float>(page_h)
+        };
+    }
+    child.safe_bbox = computeSafeBBox(child.bbox, child.mask);
+
+    const auto contour = extractOuterContour(
+        child.mask.data.data(), cw, ch, child.mask.offset_x, child.mask.offset_y);
+    if (contour.size() >= 3) {
+        auto simp = simplifyPolygonRDP(contour, 0.001, 32);
+        child.room_polygon = simp;
+        child.mask.polygon = std::move(simp);
+    } else {
+        child.room_polygon.clear();
+        child.mask.polygon.clear();
+    }
+    return child;
+}
+
+}  // namespace
+
+void splitAndPruneConcaveBubbles(
+    std::vector<BubbleDetection>& detections,
+    const uint8_t* rgb_data,
+    int page_w,
+    int page_h,
+    const std::vector<BBox>& ctd_text_boxes) {
+    if (detections.empty() || !rgb_data || page_w <= 0 || page_h <= 0) {
+        return;
+    }
+
+    int next_id = 1;
+    for (const auto& d : detections) {
+        next_id = std::max(next_id, d.id + 1);
+    }
+
+    std::vector<BubbleDetection> output;
+    output.reserve(detections.size() + 4);
+
+    for (auto& det : detections) {
+        if (!isContainerBubbleClass(det.class_id) || det.mask.empty() ||
+            det.mask.width < 16 || det.mask.height < 16) {
+            output.push_back(std::move(det));
+            continue;
+        }
+
+        const int mw = det.mask.width;
+        const int mh = det.mask.height;
+        const int off_x = det.mask.offset_x;
+        const int off_y = det.mask.offset_y;
+        const size_t total = static_cast<size_t>(mw) * static_cast<size_t>(mh);
+        if (det.mask.data.size() < total) {
+            output.push_back(std::move(det));
+            continue;
+        }
+
+        double mask_area = 0.0;
+        for (size_t i = 0; i < total; ++i) {
+            if (det.mask.data[i] != 0) mask_area += 1.0;
+        }
+        if (mask_area < 256.0) {
+            output.push_back(std::move(det));
+            continue;
+        }
+
+        // 1. Compute outer contour, convex hull, and solidity = mask_area / convex_hull_area
+        const std::vector<Point2f> contour = extractOuterContour(
+            det.mask.data.data(), mw, mh, off_x, off_y);
+        if (contour.size() < 6) {
+            output.push_back(std::move(det));
+            continue;
+        }
+
+        const std::vector<size_t> hull_idx = computeConvexHullIndices(contour);
+        double hull_area = mask_area;
+        if (hull_idx.size() >= 3) {
+            std::vector<Point2f> hull_poly;
+            hull_poly.reserve(hull_idx.size());
+            for (size_t hi : hull_idx) hull_poly.push_back(contour[hi]);
+            const double ha = std::abs(signedPolygonArea(hull_poly));
+            if (ha > 1.0) hull_area = ha;
+        }
+        const double solidity = std::min(1.0, mask_area / std::max(1.0, hull_area));
+
+        // 2. Erode mask inward by 3px to ignore outer bubble borders and extract interior text ink
+        constexpr int kBorderErode = 3;
+        std::vector<uint8_t> eroded(total, 0);
+        std::array<int, 256> luma_hist{};
+        int eroded_cnt = 0;
+        for (int y = kBorderErode; y < mh - kBorderErode; ++y) {
+            for (int x = kBorderErode; x < mw - kBorderErode; ++x) {
+                uint8_t keep = 1;
+                for (int dy = -kBorderErode; dy <= kBorderErode && keep; ++dy) {
+                    const size_t row = static_cast<size_t>(y + dy) * static_cast<size_t>(mw);
+                    for (int dx = -kBorderErode; dx <= kBorderErode; ++dx) {
+                        if (dx * dx + dy * dy > kBorderErode * kBorderErode) continue;
+                        if (det.mask.data[row + static_cast<size_t>(x + dx)] == 0) {
+                            keep = 0;
+                            break;
+                        }
+                    }
+                }
+                if (keep) {
+                    eroded[static_cast<size_t>(y) * static_cast<size_t>(mw) + static_cast<size_t>(x)] = 1;
+                    const int gx = std::clamp(off_x + x, 0, page_w - 1);
+                    const int gy = std::clamp(off_y + y, 0, page_h - 1);
+                    const size_t off = (static_cast<size_t>(gy) * static_cast<size_t>(page_w) +
+                                        static_cast<size_t>(gx)) * 3ULL;
+                    ++luma_hist[rgbToLuma(rgb_data[off], rgb_data[off + 1], rgb_data[off + 2])];
+                    ++eroded_cnt;
+                }
+            }
+        }
+        if (eroded_cnt < 32) {
+            output.push_back(std::move(det));
+            continue;
+        }
+
+        int bg_med = 240;
+        {
+            int acc = 0;
+            const int half = eroded_cnt / 2;
+            for (int v = 0; v < 256; ++v) {
+                acc += luma_hist[static_cast<size_t>(v)];
+                if (acc >= half) { bg_med = v; break; }
+            }
+        }
+        const bool dark_bg = (bg_med < 100);
+
+        std::vector<uint8_t> ink_map(total, 0);
+        int total_ink_px = 0;
+        for (int y = 0; y < mh; ++y) {
+            const size_t row = static_cast<size_t>(y) * static_cast<size_t>(mw);
+            const int gy = std::clamp(off_y + y, 0, page_h - 1);
+            const size_t img_row = static_cast<size_t>(gy) * static_cast<size_t>(page_w) * 3ULL;
+            for (int x = 0; x < mw; ++x) {
+                const size_t idx = row + static_cast<size_t>(x);
+                if (eroded[idx] == 0) continue;
+                const int gx = std::clamp(off_x + x, 0, page_w - 1);
+                const size_t off = img_row + static_cast<size_t>(gx) * 3ULL;
+                const int lum = static_cast<int>(rgbToLuma(rgb_data[off], rgb_data[off + 1], rgb_data[off + 2]));
+                const bool is_ink = dark_bg ? (lum - bg_med >= 45) : (bg_med - lum >= 45);
+                if (is_ink) {
+                    ink_map[idx] = 1;
+                    ++total_ink_px;
+                }
+            }
+        }
+
+        if (total_ink_px < 12) {
+            output.push_back(std::move(det));
+            continue;
+        }
+
+        // Extract 8-connected raw ink components (glyphs / strokes)
+        struct RawComp {
+            std::vector<std::array<int, 2>> pts;
+            int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        };
+        std::vector<RawComp> raw_comps;
+        std::vector<uint8_t> vis(total, 0);
+        std::vector<int> q;
+        q.reserve(256);
+        static constexpr int kDx8[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
+        static constexpr int kDy8[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
+
+        for (int y = 0; y < mh; ++y) {
+            for (int x = 0; x < mw; ++x) {
+                const size_t start = static_cast<size_t>(y) * static_cast<size_t>(mw) + static_cast<size_t>(x);
+                if (!ink_map[start] || vis[start]) continue;
+                vis[start] = 1;
+                q.clear();
+                q.push_back(static_cast<int>(start));
+                RawComp rc;
+                rc.x1 = off_x + x; rc.x2 = off_x + x;
+                rc.y1 = off_y + y; rc.y2 = off_y + y;
+                size_t head = 0;
+                while (head < q.size()) {
+                    const int cur = q[head++];
+                    const int cx = cur % mw;
+                    const int cy = cur / mw;
+                    const int px = off_x + cx;
+                    const int py = off_y + cy;
+                    rc.pts.push_back({px, py});
+                    if (px < rc.x1) rc.x1 = px;
+                    if (px > rc.x2) rc.x2 = px;
+                    if (py < rc.y1) rc.y1 = py;
+                    if (py > rc.y2) rc.y2 = py;
+                    for (int k = 0; k < 8; ++k) {
+                        const int nx = cx + kDx8[k];
+                        const int ny = cy + kDy8[k];
+                        if (nx < 0 || nx >= mw || ny < 0 || ny >= mh) continue;
+                        const size_t nidx = static_cast<size_t>(ny) * static_cast<size_t>(mw) + static_cast<size_t>(nx);
+                        if (ink_map[nidx] && !vis[nidx]) {
+                            vis[nidx] = 1;
+                            q.push_back(static_cast<int>(nidx));
+                        }
+                    }
+                }
+                if (rc.pts.size() >= 3) {
+                    raw_comps.push_back(std::move(rc));
+                }
+            }
+        }
+
+        // Compute median character/column width
+        double median_col_w = 12.0;
+        if (!raw_comps.empty()) {
+            std::vector<int> widths;
+            widths.reserve(raw_comps.size());
+            for (const auto& rc : raw_comps) {
+                widths.push_back(std::max(1, rc.x2 - rc.x1 + 1));
+            }
+            std::sort(widths.begin(), widths.end());
+            median_col_w = std::clamp(static_cast<double>(widths[widths.size() / 2]), 6.0, 28.0);
+        }
+
+        // Single-linkage clustering of raw ink components into dialogue pockets
+        const int merge_gap_x = std::clamp(static_cast<int>(std::round(median_col_w * 1.15)), 10, 22);
+        const int merge_gap_y = std::clamp(static_cast<int>(std::round(median_col_w * 1.35)), 12, 26);
+        const size_t nc = raw_comps.size();
+        std::vector<int> parent_uf(nc);
+        std::iota(parent_uf.begin(), parent_uf.end(), 0);
+        auto findUF = [&](int a) {
+            while (parent_uf[static_cast<size_t>(a)] != a) {
+                parent_uf[static_cast<size_t>(a)] = parent_uf[static_cast<size_t>(parent_uf[static_cast<size_t>(a)])];
+                a = parent_uf[static_cast<size_t>(a)];
+            }
+            return a;
+        };
+        for (size_t i = 0; i < nc; ++i) {
+            for (size_t j = i + 1; j < nc; ++j) {
+                const int gx = std::max(0, std::max(raw_comps[i].x1, raw_comps[j].x1) -
+                                           std::min(raw_comps[i].x2, raw_comps[j].x2));
+                const int gy = std::max(0, std::max(raw_comps[i].y1, raw_comps[j].y1) -
+                                           std::min(raw_comps[i].y2, raw_comps[j].y2));
+                if (gx <= merge_gap_x && gy <= merge_gap_y) {
+                    const int ra = findUF(static_cast<int>(i));
+                    const int rb = findUF(static_cast<int>(j));
+                    if (ra != rb) parent_uf[static_cast<size_t>(rb)] = ra;
+                }
+            }
+        }
+
+        std::unordered_map<int, InkCluster> cluster_map;
+        for (size_t i = 0; i < nc; ++i) {
+            const int r = findUF(static_cast<int>(i));
+            auto& cl = cluster_map[r];
+            if (cl.pixels.empty()) {
+                cl.x1 = raw_comps[i].x1; cl.y1 = raw_comps[i].y1;
+                cl.x2 = raw_comps[i].x2; cl.y2 = raw_comps[i].y2;
+            } else {
+                cl.x1 = std::min(cl.x1, raw_comps[i].x1);
+                cl.y1 = std::min(cl.y1, raw_comps[i].y1);
+                cl.x2 = std::max(cl.x2, raw_comps[i].x2);
+                cl.y2 = std::max(cl.y2, raw_comps[i].y2);
+            }
+            cl.pixels.insert(cl.pixels.end(), raw_comps[i].pts.begin(), raw_comps[i].pts.end());
+        }
+
+        std::vector<InkCluster> clusters;
+        for (auto& kv : cluster_map) {
+            auto& cl = kv.second;
+            if (static_cast<int>(cl.pixels.size()) < std::max(8, total_ink_px / 50)) continue;
+            double sx = 0.0, sy = 0.0;
+            for (const auto& p : cl.pixels) { sx += p[0]; sy += p[1]; }
+            cl.cx = static_cast<float>(sx / static_cast<double>(cl.pixels.size()));
+            cl.cy = static_cast<float>(sy / static_cast<double>(cl.pixels.size()));
+            clusters.push_back(std::move(cl));
+        }
+
+        // Also check overlapping CTD text boxes if ink clustering yielded < 2 clusters
+        if (clusters.size() < 2 && !ctd_text_boxes.empty()) {
+            std::vector<InkCluster> ctd_clusters;
+            for (const auto& tb : ctd_text_boxes) {
+                if (computeIoA(tb, det.bbox) < 0.50f) continue;
+                InkCluster cl;
+                cl.x1 = static_cast<int>(std::floor(tb.x1));
+                cl.y1 = static_cast<int>(std::floor(tb.y1));
+                cl.x2 = static_cast<int>(std::ceil(tb.x2));
+                cl.y2 = static_cast<int>(std::ceil(tb.y2));
+                for (int y = std::max(0, cl.y1 - off_y); y < std::min(mh, cl.y2 - off_y); ++y) {
+                    const size_t row = static_cast<size_t>(y) * static_cast<size_t>(mw);
+                    for (int x = std::max(0, cl.x1 - off_x); x < std::min(mw, cl.x2 - off_x); ++x) {
+                        if (ink_map[row + static_cast<size_t>(x)]) {
+                            cl.pixels.push_back({off_x + x, off_y + y});
+                        }
+                    }
+                }
+                if (cl.pixels.size() >= 8) {
+                    double sx = 0.0, sy = 0.0;
+                    for (const auto& p : cl.pixels) { sx += p[0]; sy += p[1]; }
+                    cl.cx = static_cast<float>(sx / static_cast<double>(cl.pixels.size()));
+                    cl.cy = static_cast<float>(sy / static_cast<double>(cl.pixels.size()));
+                    ctd_clusters.push_back(std::move(cl));
+                }
+            }
+            if (ctd_clusters.size() >= 2) {
+                clusters = std::move(ctd_clusters);
+            }
+        }
+
+        std::sort(clusters.begin(), clusters.end(), [](const InkCluster& a, const InkCluster& b) {
+            return a.pixels.size() > b.pixels.size();
+        });
+
+        // 3. Convexity / Solidity Gate: protect normal oval/rectangular bubbles (solidity >= 0.86)
+        bool has_internal_wall = false;
+        if (clusters.size() >= 2) {
+            has_internal_wall = hasDarkWallOnBresenham(
+                rgb_data, page_w, page_h,
+                static_cast<int>(std::lround(clusters[0].cx)),
+                static_cast<int>(std::lround(clusters[0].cy)),
+                static_cast<int>(std::lround(clusters[1].cx)),
+                static_cast<int>(std::lround(clusters[1].cy)),
+                clusters[0], clusters[1]);
+        }
+
+        if (solidity >= 0.86 && !has_internal_wall) {
+            output.push_back(std::move(det));
+            continue;
+        }
+
+        // Collect convexity defect vertices (depth >= 0.04 * sqrt(mask_area))
+        const size_t n = contour.size();
+        const size_t m = hull_idx.size();
+        const double min_defect_depth = 0.04 * std::sqrt(mask_area);
+        std::vector<size_t> defect_vertices;
+        if (m >= 3) {
+            for (size_t k = 0; k < m; ++k) {
+                const size_t a = hull_idx[k];
+                const size_t b = hull_idx[(k + 1) % m];
+                const Point2f& pa = contour[a];
+                const Point2f& pb = contour[b];
+                const double edge_len = dist2d(pa, pb);
+                if (edge_len <= 1e-6) continue;
+                double max_d = 0.0;
+                size_t best_v = a;
+                for (size_t cur = (a + 1) % n; cur != b; cur = (cur + 1) % n) {
+                    const double d = std::abs(cross2d(pa, pb, contour[cur])) / edge_len;
+                    if (d > max_d) {
+                        max_d = d;
+                        best_v = cur;
+                    }
+                }
+                if (max_d >= min_defect_depth && best_v != a && best_v != b) {
+                    defect_vertices.push_back(best_v);
+                }
+            }
+        }
+
+        struct PinchChord {
+            size_t i1 = 0;
+            size_t i2 = 0;
+            double len = 0.0;
+        };
+        std::vector<PinchChord> pinch_chords;
+        auto addChord = [&](size_t u, size_t v) {
+            if (u == v) return;
+            const size_t i1 = std::min(u, v);
+            const size_t i2 = std::max(u, v);
+            if (i2 - i1 < 2 || (n - (i2 - i1)) < 2) return;
+            const Point2f& p1 = contour[i1];
+            const Point2f& p2 = contour[i2];
+            const double len = dist2d(p1, p2);
+            if (len <= 2.0) return;
+            // Verify chord interior lies inside contour
+            for (int s = 1; s <= 5; ++s) {
+                const float t = static_cast<float>(s) / 6.0f;
+                const Point2f mid{p1.x + t * (p2.x - p1.x), p1.y + t * (p2.y - p1.y)};
+                if (!pointInPolygon(mid, contour)) return;
+            }
+            pinch_chords.push_back(PinchChord{i1, i2, len});
+        };
+
+        for (size_t a = 0; a < defect_vertices.size(); ++a) {
+            for (size_t b = a + 1; b < defect_vertices.size(); ++b) {
+                addChord(defect_vertices[a], defect_vertices[b]);
+            }
+        }
+        // Also pair each defect vertex with sampled opposite contour vertices
+        if (!defect_vertices.empty()) {
+            const size_t stride = std::max<size_t>(1, n / 36);
+            for (size_t dv : defect_vertices) {
+                for (size_t v = 0; v < n; v += stride) {
+                    const size_t cyc = std::min((v + n - dv) % n, (dv + n - v) % n);
+                    if (cyc >= n / 6) {
+                        addChord(dv, v);
+                    }
+                }
+            }
+        }
+        std::sort(pinch_chords.begin(), pinch_chords.end(),
+                  [](const PinchChord& a, const PinchChord& b) { return a.len < b.len; });
+
+        // 4. Text-First Splitting (>= 2 text clusters)
+        if (clusters.size() >= 2) {
+            const InkCluster& c1 = clusters[0];
+            const InkCluster& c2 = clusters[1];
+            const double gap_x = static_cast<double>(std::max(0, std::max(c1.x1, c2.x1) - std::min(c1.x2, c2.x2)));
+            const double gap_y = static_cast<double>(std::max(0, std::max(c1.y1, c2.y1) - std::min(c1.y2, c2.y2)));
+            const double valley_gap = std::hypot(gap_x, gap_y);
+            const bool has_whitespace_valley = (valley_gap >= 1.6 * median_col_w);
+            const double max_lobe_span = static_cast<double>(std::max(mw, mh));
+
+            int chosen_chord = -1;
+            if (solidity < 0.86 && (has_whitespace_valley || has_internal_wall)) {
+                for (size_t ci = 0; ci < pinch_chords.size(); ++ci) {
+                    const auto& ch = pinch_chords[ci];
+                    if (ch.len >= 0.65 * max_lobe_span) continue;
+                    const Point2f& p1 = contour[ch.i1];
+                    const Point2f& p2 = contour[ch.i2];
+
+                    auto sideFrac = [&](const InkCluster& cl) -> std::pair<double, double> {
+                        int pos = 0, neg = 0;
+                        for (const auto& pt : cl.pixels) {
+                            const double cr = cross2d(p1, p2, Point2f{static_cast<float>(pt[0]) + 0.5f,
+                                                                      static_cast<float>(pt[1]) + 0.5f});
+                            if (cr >= 0.0) ++pos;
+                            if (cr <= 0.0) ++neg;
+                        }
+                        const double inv = 1.0 / static_cast<double>(std::max<size_t>(1, cl.pixels.size()));
+                        return {pos * inv, neg * inv};
+                    };
+                    const auto [p1_pos, p1_neg] = sideFrac(c1);
+                    const auto [p2_pos, p2_neg] = sideFrac(c2);
+                    const bool sep_ab = (p1_pos >= 0.85 && p2_neg >= 0.85);
+                    const bool sep_ba = (p1_neg >= 0.85 && p2_pos >= 0.85);
+                    if (sep_ab || sep_ba) {
+                        chosen_chord = static_cast<int>(ci);
+                        break;
+                    }
+                }
+            }
+
+            if (chosen_chord >= 0) {
+                const Point2f& p1 = contour[pinch_chords[static_cast<size_t>(chosen_chord)].i1];
+                const Point2f& p2 = contour[pinch_chords[static_cast<size_t>(chosen_chord)].i2];
+                std::vector<uint8_t> mask_a(total, 0);
+                std::vector<uint8_t> mask_b(total, 0);
+                for (int y = 0; y < mh; ++y) {
+                    const size_t row = static_cast<size_t>(y) * static_cast<size_t>(mw);
+                    for (int x = 0; x < mw; ++x) {
+                        const size_t idx = row + static_cast<size_t>(x);
+                        if (det.mask.data[idx] == 0) continue;
+                        const Point2f pt{static_cast<float>(off_x + x) + 0.5f,
+                                         static_cast<float>(off_y + y) + 0.5f};
+                        if (cross2d(p1, p2, pt) >= 0.0) mask_a[idx] = 255;
+                        else mask_b[idx] = 255;
+                    }
+                }
+                BubbleDetection child_a = buildChildFromMask(det, mask_a, mw, mh, off_x, off_y, page_w, page_h, det.id);
+                BubbleDetection child_b = buildChildFromMask(det, mask_b, mw, mh, off_x, off_y, page_w, page_h, next_id++);
+                if (!child_a.mask.empty() && !child_b.mask.empty()) {
+                    output.push_back(std::move(child_a));
+                    output.push_back(std::move(child_b));
+                    continue;
+                }
+            } else if (has_internal_wall) {
+                // EDT watershed partition between the two cluster seeds
+                std::vector<uint8_t> seed1(total, 0), seed2(total, 0);
+                for (const auto& pt : c1.pixels) {
+                    const int lx = pt[0] - off_x, ly = pt[1] - off_y;
+                    if (lx >= 0 && lx < mw && ly >= 0 && ly < mh) {
+                        seed1[static_cast<size_t>(ly) * static_cast<size_t>(mw) + static_cast<size_t>(lx)] = 1;
+                    }
+                }
+                for (const auto& pt : c2.pixels) {
+                    const int lx = pt[0] - off_x, ly = pt[1] - off_y;
+                    if (lx >= 0 && lx < mw && ly >= 0 && ly < mh) {
+                        seed2[static_cast<size_t>(ly) * static_cast<size_t>(mw) + static_cast<size_t>(lx)] = 1;
+                    }
+                }
+                std::vector<float> d1, d2;
+                if (computeEuclideanDistanceSqFH(seed1.data(), mw, mh, d1) &&
+                    computeEuclideanDistanceSqFH(seed2.data(), mw, mh, d2)) {
+                    std::vector<uint8_t> mask_a(total, 0), mask_b(total, 0);
+                    for (size_t i = 0; i < total; ++i) {
+                        if (det.mask.data[i] == 0) continue;
+                        if (d1[i] <= d2[i]) mask_a[i] = 255;
+                        else mask_b[i] = 255;
+                    }
+                    BubbleDetection child_a = buildChildFromMask(det, mask_a, mw, mh, off_x, off_y, page_w, page_h, det.id);
+                    BubbleDetection child_b = buildChildFromMask(det, mask_b, mw, mh, off_x, off_y, page_w, page_h, next_id++);
+                    if (!child_a.mask.empty() && !child_b.mask.empty()) {
+                        output.push_back(std::move(child_a));
+                        output.push_back(std::move(child_b));
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 5. Empty-Lobe Pruning (solidity < 0.86 with Single Text Cluster)
+        if (solidity < 0.86 && clusters.size() == 1 && !pinch_chords.empty()) {
+            int best_prune_idx = -1;
+            bool prune_pos_side = false;
+            double best_prune_score = std::numeric_limits<double>::infinity();
+
+            for (size_t ci = 0; ci < pinch_chords.size(); ++ci) {
+                const auto& ch = pinch_chords[ci];
+                const Point2f& p1 = contour[ch.i1];
+                const Point2f& p2 = contour[ch.i2];
+
+                int area_pos = 0, area_neg = 0;
+                int ink_pos = 0, ink_neg = 0;
+                for (int y = 0; y < mh; ++y) {
+                    const size_t row = static_cast<size_t>(y) * static_cast<size_t>(mw);
+                    for (int x = 0; x < mw; ++x) {
+                        const size_t idx = row + static_cast<size_t>(x);
+                        if (det.mask.data[idx] == 0) continue;
+                        const Point2f pt{static_cast<float>(off_x + x) + 0.5f,
+                                         static_cast<float>(off_y + y) + 0.5f};
+                        if (cross2d(p1, p2, pt) >= 0.0) {
+                            ++area_pos;
+                            if (ink_map[idx]) ++ink_pos;
+                        } else {
+                            ++area_neg;
+                            if (ink_map[idx]) ++ink_neg;
+                        }
+                    }
+                }
+
+                const double frac_area_pos = static_cast<double>(area_pos) / mask_area;
+                const double frac_area_neg = static_cast<double>(area_neg) / mask_area;
+                const double frac_ink_pos = static_cast<double>(ink_pos) / static_cast<double>(total_ink_px);
+                const double frac_ink_neg = static_cast<double>(ink_neg) / static_cast<double>(total_ink_px);
+
+                if (frac_ink_pos < 0.02 && frac_area_pos >= 0.15) {
+                    const double score = ch.len / std::sqrt(static_cast<double>(area_pos));
+                    if (score < best_prune_score) {
+                        best_prune_score = score;
+                        best_prune_idx = static_cast<int>(ci);
+                        prune_pos_side = true;
+                    }
+                } else if (frac_ink_neg < 0.02 && frac_area_neg >= 0.15) {
+                    const double score = ch.len / std::sqrt(static_cast<double>(area_neg));
+                    if (score < best_prune_score) {
+                        best_prune_score = score;
+                        best_prune_idx = static_cast<int>(ci);
+                        prune_pos_side = false;
+                    }
+                }
+            }
+
+            if (best_prune_idx >= 0) {
+                const Point2f& p1 = contour[pinch_chords[static_cast<size_t>(best_prune_idx)].i1];
+                const Point2f& p2 = contour[pinch_chords[static_cast<size_t>(best_prune_idx)].i2];
+                std::vector<uint8_t> kept_mask(total, 0);
+                for (int y = 0; y < mh; ++y) {
+                    const size_t row = static_cast<size_t>(y) * static_cast<size_t>(mw);
+                    for (int x = 0; x < mw; ++x) {
+                        const size_t idx = row + static_cast<size_t>(x);
+                        if (det.mask.data[idx] == 0) continue;
+                        const Point2f pt{static_cast<float>(off_x + x) + 0.5f,
+                                         static_cast<float>(off_y + y) + 0.5f};
+                        const bool is_pos = (cross2d(p1, p2, pt) >= 0.0);
+                        if (is_pos != prune_pos_side) {
+                            kept_mask[idx] = 255;
+                        }
+                    }
+                }
+                BubbleDetection pruned = buildChildFromMask(
+                    det, kept_mask, mw, mh, off_x, off_y, page_w, page_h, det.id);
+                if (!pruned.mask.empty()) {
+                    output.push_back(std::move(pruned));
+                    continue;
+                }
+            }
+        }
+
+        output.push_back(std::move(det));
+    }
+
+    detections = std::move(output);
 }
 
 }  // namespace vellum::detector

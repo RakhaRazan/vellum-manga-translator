@@ -5,7 +5,7 @@ if(POLICY CMP0135)
 endif()
 
 project(Vellum
-    VERSION 3.1.0
+    VERSION 3.2.0
     DESCRIPTION "Vellum Native Modern C++17 Backend & WebView2 Desktop Host"
     LANGUAGES C CXX
 )
@@ -197,7 +197,7 @@ endif()
 
 FetchContent_Declare(
     stb_headers
-    URL https://github.com/nothings/stb/archive/refs/heads/master.tar.gz
+    URL https://github.com/nothings/stb/archive/5c205738c191bcb0abc65c4febfa9bd25ff35234.tar.gz
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(stb_headers)
@@ -278,6 +278,8 @@ add_executable(VellumCore WIN32
     src/pipeline/math_nlp_qc.hpp
     src/pipeline/math_nlp_qc.cpp
     src/pipeline/translator.cpp
+    src/pipeline/upscaler.hpp
+    src/pipeline/upscaler.cpp
     ${VELLUM_RC_FILE}
 )
 

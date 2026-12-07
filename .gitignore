@@ -1,14 +1,20 @@
 # Models, fonts, cache, local settings & large weight files
 Vellum.exe
 Vellum_Runtime/
-models/
+models/*
+!models/.gitkeep
+models/**/*.onnx
+models/**/*.gguf
+models/**/*.bin
+models/**/*.safetensors
 *.WebView2/
 fonts/*
 !fonts/.gitkeep
-fonts/*.ttf
-fonts/*.otf
-fonts/*.ttc
-fonts/*.woff2
+fonts/**/*.ttf
+fonts/**/*.otf
+fonts/**/*.ttc
+fonts/**/*.woff2
+fonts/downloaded/
 fonts/*.woff
 cache/
 projects_cache/
@@ -55,6 +61,7 @@ release/
 venv/
 .venv/
 __pycache__/
+packaging/__pycache__/
 *.py[cod]
 tools/detector_trainer/datasets/
 tools/detector_trainer/runs/

@@ -147,8 +147,11 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
 
     server.Post("/api/system/relaunch", [&ctx](const httplib::Request&, httplib::Response& res) {
         send_json(res, {{"ok", true}, {"relaunching", true}});
-        std::thread([]() {
+        std::thread([&ctx]() {
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            SetThreadExecutionState(ES_CONTINUOUS);
+            ctx.cancel_and_join_upscale_jobs();
+            ctx.stop_async_png_writer();
             ExitProcess(42);
         }).detach();
     });
@@ -180,6 +183,10 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
         send_json(res, ctx.model_manager->get_pipeline_models_json(current_settings));
     });
 
+    server.Get("/api/upscale/models", [&ctx](const httplib::Request&, httplib::Response& res) {
+        send_json(res, ctx.model_manager->list_upscale_models_json());
+    });
+
     auto handle_unload_sessions = [&ctx](const httplib::Request&, httplib::Response& res) {
         ctx.cancel_pending_unload();
         ctx.unload_all_sessions();
@@ -204,9 +211,9 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
             }
         }
 
-        if (stage != "detect" && stage != "ocr" && stage != "inpaint" && stage != "all") {
+        if (stage != "detect" && stage != "ocr" && stage != "inpaint" && stage != "upscale" && stage != "all") {
             send_json(res, {
-                {"detail", "Invalid stage '" + stage + "'. Expected one of: detect, ocr, inpaint, all."},
+                {"detail", "Invalid stage '" + stage + "'. Expected one of: detect, ocr, inpaint, upscale, all."},
             }, 400);
             return;
         }
@@ -223,6 +230,9 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
                 pipeline::ModelManager::trim_process_heap();
             } else if (stage == "inpaint") {
                 if (ctx.inpainter) ctx.inpainter->unload();
+                pipeline::ModelManager::trim_process_heap();
+            } else if (stage == "upscale") {
+                if (ctx.upscaler) ctx.upscaler->unload_all();
                 pipeline::ModelManager::trim_process_heap();
             } else {
                 ctx.unload_all_sessions_unlocked();
@@ -1014,25 +1024,52 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
             app_root = util::get_comic_translator_app_dir();
         }
         std::error_code ec;
+        const fs::path cwd = fs::current_path(ec);
+        auto dir_has_entries = [](const fs::path& p) -> bool {
+            std::error_code d_ec;
+            if (!fs::is_directory(p, d_ec) || d_ec) return false;
+            auto it = fs::directory_iterator(p, d_ec);
+            return !d_ec && it != fs::directory_iterator();
+        };
+        auto pick_dir = [&](const std::wstring& sub, const fs::path& primary) -> fs::path {
+            std::vector<fs::path> candidates;
+            if (!primary.empty()) candidates.push_back(primary);
+            candidates.push_back(app_root / sub);
+            if (!cwd.empty()) {
+                candidates.push_back(cwd / sub);
+                if (cwd.has_parent_path()) candidates.push_back(cwd.parent_path() / sub);
+            }
+            if (!ctx.exe_dir.empty()) {
+                candidates.push_back(ctx.exe_dir / sub);
+                if (ctx.exe_dir.has_parent_path()) candidates.push_back(ctx.exe_dir.parent_path() / sub);
+            }
+            for (const auto& c : candidates) {
+                if (dir_has_entries(c)) return c;
+            }
+            for (const auto& c : candidates) {
+                std::error_code d_ec;
+                if (fs::is_directory(c, d_ec) && !d_ec) return c;
+            }
+            return !primary.empty() ? primary : (app_root / sub);
+        };
+
         if (name == "cache") {
-            return app_root / L"cache";
+            return pick_dir(L"cache", app_root / L"cache");
         }
         if (name == "projects_cache") {
-            return app_root / L"projects_cache";
+            return pick_dir(L"projects_cache", app_root / L"projects_cache");
         }
         if (name == "models") {
-            if (ctx.model_manager) {
-                return ctx.model_manager->models_dir();
-            }
-            return app_root / L"models";
+            const fs::path mm_dir = ctx.model_manager ? ctx.model_manager->models_dir() : fs::path{};
+            return pick_dir(L"models", mm_dir);
         }
         if (name == "release") {
-            const fs::path rel_dir = app_root / L"release";
-            if (fs::is_directory(rel_dir, ec) && !ec) return rel_dir;
+            const fs::path picked = pick_dir(L"release", app_root / L"release");
+            if (dir_has_entries(picked)) return picked;
             if (!ctx.exe_dir.empty() && fs::is_directory(ctx.exe_dir, ec) && !ec) return ctx.exe_dir;
-            return rel_dir;
+            return picked;
         }
-        return app_root / util::utf8_to_wide(name);
+        return pick_dir(util::utf8_to_wide(name), app_root / util::utf8_to_wide(name));
     };
 
     server.Get("/api/storage/stats", [resolve_storage_dir](const httplib::Request&, httplib::Response& res) {
@@ -1042,20 +1079,28 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
             uint64_t folder_count = 0;
             std::error_code ec;
             if (fs::is_directory(dir, ec) && !ec) {
-                for (const auto& entry : fs::recursive_directory_iterator(
-                         dir, fs::directory_options::skip_permission_denied, ec)) {
-                    if (ec) break;
-                    std::error_code entry_ec;
-                    if (entry.is_directory(entry_ec) && !entry_ec) {
-                        ++folder_count;
-                        continue;
-                    }
-                    if (entry.is_regular_file(entry_ec) && !entry_ec) {
-                        const uint64_t sz = static_cast<uint64_t>(entry.file_size(entry_ec));
-                        if (!entry_ec) {
-                            total_bytes += sz;
-                            ++file_count;
+                fs::recursive_directory_iterator it(
+                    dir, fs::directory_options::skip_permission_denied, ec);
+                const fs::recursive_directory_iterator end;
+                while (!ec && it != end) {
+                    try {
+                        std::error_code entry_ec;
+                        if (it->is_directory(entry_ec) && !entry_ec) {
+                            ++folder_count;
+                        } else if (it->is_regular_file(entry_ec) && !entry_ec) {
+                            const uint64_t sz = static_cast<uint64_t>(it->file_size(entry_ec));
+                            if (!entry_ec) {
+                                total_bytes += sz;
+                                ++file_count;
+                            }
                         }
+                    } catch (const fs::filesystem_error&) {
+                        // Skip locked or inaccessible entries
+                    }
+                    it.increment(ec);
+                    if (ec) {
+                        ec.clear();
+                        break;
                     }
                 }
             }

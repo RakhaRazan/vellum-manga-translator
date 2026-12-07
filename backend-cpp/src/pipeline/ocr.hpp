@@ -108,6 +108,18 @@ public:
         const std::vector<OcrBubbleInput>& bubbles,
         const OcrOptions& options = {});
 
+    struct MultiPageOcrInput {
+        const uint8_t* rgb_data = nullptr;
+        int width = 0;
+        int height = 0;
+        std::vector<OcrBubbleInput> bubbles;
+    };
+
+    // Flatten blocks across multiple pages (max 4) into a single batched GPU OCR pass.
+    std::vector<OcrStageResult> recognize_pages_batch(
+        const std::vector<MultiPageOcrInput>& pages,
+        const OcrOptions& options = {});
+
     // Explicitly release all loaded ONNX OCR sessions and dictionaries.
     void unload();
     bool is_loaded() const noexcept {

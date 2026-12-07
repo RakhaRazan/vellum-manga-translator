@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -16,9 +16,11 @@ import PipelineTab from './settings/PipelineTab.jsx';
 import ProvidersTab from './settings/ProvidersTab.jsx';
 import TranslationTab from './settings/TranslationTab.jsx';
 import TypesettingTab from './settings/TypesettingTab.jsx';
+import UpscaleTab from './settings/UpscaleTab.jsx';
 import StorageAboutTab from './settings/StorageAboutTab.jsx';
 
 export default function SettingsModal({ isOpen, onClose, onSaved, onApplyTypesettingToPage }) {
+  const backdropMouseDownRef = useRef(false);
   const ctx = useSettingsController({ isOpen, onClose, onSaved, onApplyTypesettingToPage });
   const {
     runtimeStatus,
@@ -45,7 +47,15 @@ export default function SettingsModal({ isOpen, onClose, onSaved, onApplyTypeset
       aria-modal="true"
       aria-labelledby="settings-modal-title"
       data-testid="settings-modal"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropMouseDownRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        backdropMouseDownRef.current = false;
+      }}
     >
       <div
         className="w-full max-w-5xl h-[86vh] max-h-[760px] rounded-studio-md border border-studio-border bg-studio-panel shadow-2xl flex flex-col overflow-hidden"
@@ -183,6 +193,7 @@ export default function SettingsModal({ isOpen, onClose, onSaved, onApplyTypeset
             {activeTab === 'providers' && <ProvidersTab ctx={ctx} />}
             {activeTab === 'translation' && <TranslationTab ctx={ctx} />}
             {activeTab === 'typesetting' && <TypesettingTab ctx={ctx} />}
+            {activeTab === 'upscale' && <UpscaleTab ctx={ctx} />}
             {activeTab === 'storage' && <StorageAboutTab ctx={ctx} />}
           </div>
         </div>

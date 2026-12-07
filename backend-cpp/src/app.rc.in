@@ -3,8 +3,8 @@
 101 ICON "@VELLUM_ICON_RC_PATH@"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 3,1,0,0
- PRODUCTVERSION 3,1,0,0
+ FILEVERSION 3,2,0,0
+ PRODUCTVERSION 3,2,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -17,11 +17,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Vellum Studio"
             VALUE "FileDescription", "Vellum Studio - Native C++17 Comic Translator"
-            VALUE "FileVersion", "3.1.0.0"
+            VALUE "FileVersion", "3.2.0.0"
             VALUE "InternalName", "Vellum"
             VALUE "OriginalFilename", "Vellum.exe"
             VALUE "ProductName", "Vellum Studio"
-            VALUE "ProductVersion", "3.1.0"
+            VALUE "ProductVersion", "3.2.0"
         END
     END
     BLOCK "VarFileInfo"

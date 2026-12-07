@@ -4,9 +4,9 @@ Vellum Detector Engine v2 - Static ONNX Exporter & Quantizer.
 
 Exports a trained YOLO11-Seg .pt checkpoint to static 1024x1024 ONNX (opset=17,
 simplify=True, nms=False) and emits 3 deployment-ready weights into `models/`:
-  - vellum-det-yolo11m-seg-1024-fp32.onnx (reference)
-  - vellum-det-yolo11m-seg-1024-fp16.onnx (primary GPU CUDA/DirectML)
-  - vellum-det-yolo11m-seg-1024-int8.onnx (static QDQ INT8 calibrated on 300-500 comic pages)
+  - `models/vellum-det-yolo11m-seg-1024-fp32/vellum-det-yolo11m-seg-1024-fp32.onnx` (reference)
+  - `models/vellum-det-yolo11m-seg-1024-fp16/vellum-det-yolo11m-seg-1024-fp16.onnx` (primary GPU CUDA/DirectML)
+  - `models/vellum-det-yolo11m-seg-1024-int8/vellum-det-yolo11m-seg-1024-int8.onnx` (static QDQ INT8 calibrated on 300-500 comic pages)
 """
 
 from __future__ import annotations

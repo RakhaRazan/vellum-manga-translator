@@ -1,5 +1,6 @@
 #include "exporter.hpp"
 #include "pipeline/math_inpaint_ops.hpp"
+#include "util/image_ops.hpp"
 #include "utils.hpp"
 
 #include <miniz.h>
@@ -33,18 +34,27 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr size_t kMaxSingleImageBytes = 64ULL * 1024ULL * 1024ULL;                   // 64 MiB
+constexpr size_t kMaxSingleImageBytes = 256ULL * 1024ULL * 1024ULL;                  // 256 MiB
+constexpr size_t kAutoNormalizeBytesThreshold = 32ULL * 1024ULL * 1024ULL;           // 32 MiB
+constexpr int kAutoNormalizeMaxWidth = 2560;
+constexpr int kAutoNormalizeHighResMaxWidth = 3840;
+constexpr int kAutoNormalizeWebtoonMaxWidth = 1600;
+constexpr uint64_t kAutoNormalizeMaxPixels = 25000000ULL;                            // 25 MP
+constexpr uint64_t kAutoNormalizeHighResMaxPixels = 36000000ULL;                     // 36 MP
+
+std::atomic<bool> g_high_res_import_cap{false};
+
+struct ArchiveImportStats {
+    size_t resized_pages = 0;
+    size_t skipped_pages = 0;
+};
+thread_local ArchiveImportStats tl_last_archive_import_stats{};
 
 inline mz_bool mz_zip_writer_init_cfile_v2(mz_zip_archive* pZip, FILE* pFile, mz_uint flags) {
     return mz_zip_writer_init_cfile(pZip, pFile, flags);
 }
 
-struct StbiDeleter {
-    void operator()(unsigned char* ptr) const noexcept {
-        if (ptr) stbi_image_free(ptr);
-    }
-};
-using StbiBuffer = std::unique_ptr<unsigned char, StbiDeleter>;
+using StbiBuffer = util::StbiPtr;
 
 bool is_safe_image_id(const std::string& id) {
     if (id.empty() || id.size() > 128) return false;
@@ -295,6 +305,7 @@ std::vector<uint8_t> flatten_pixels_to_rgb(
 }
 
 std::vector<uint8_t> encode_rgb_png(const uint8_t* rgb, int width, int height, bool smart_gray = false) {
+    stbi_write_png_compression_level = 1;
     std::vector<uint8_t> out;
     out.reserve(static_cast<size_t>(width) * static_cast<size_t>(height));
     if (smart_gray &&
@@ -1092,6 +1103,7 @@ std::vector<ExtractedArchivePage> extract_archive_pages_from_zip_handle(
         }
     }
 
+    tl_last_archive_import_stats = {};
     std::vector<ExtractedArchivePage> extracted;
     extracted.reserve(candidates.size());
     uint64_t cumulative_bytes = 0;
@@ -1101,18 +1113,17 @@ std::vector<ExtractedArchivePage> extract_archive_pages_from_zip_handle(
         size_t extracted_size = 0;
         void* raw_ptr = mz_zip_reader_extract_to_heap(&zip, cand.index, &extracted_size, 0);
         if (!raw_ptr) {
-            throw ArchiveImportError("Failed to read '" + cand.member_name + "' from archive.");
+            ++tl_last_archive_import_stats.skipped_pages;
+            continue;
         }
         std::vector<uint8_t> raw_bytes(
             static_cast<const uint8_t*>(raw_ptr),
             static_cast<const uint8_t*>(raw_ptr) + extracted_size);
         mz_free(raw_ptr);
 
-        if (raw_bytes.empty()) {
-            throw ArchiveImportError("Archive entry '" + cand.member_name + "' is empty.");
-        }
-        if (raw_bytes.size() > kMaxSingleImageBytes) {
-            throw ArchiveImportError("Archive entry '" + cand.member_name + "' exceeds 64 MiB limit.");
+        if (raw_bytes.empty() || raw_bytes.size() > kMaxSingleImageBytes) {
+            ++tl_last_archive_import_stats.skipped_pages;
+            continue;
         }
         cumulative_bytes += static_cast<uint64_t>(raw_bytes.size());
         if (cumulative_bytes > kMaxArchiveUncompressedBytes) {
@@ -1122,34 +1133,108 @@ std::vector<ExtractedArchivePage> extract_archive_pages_from_zip_handle(
         const DetectedImageFormat fmt = detect_image_magic(raw_bytes);
         int width = 0;
         int height = 0;
+        int channels = 0;
+        bool info_ok = false;
+
+        if (fmt == DetectedImageFormat::Webp) {
+            info_ok = parse_webp_dimensions(raw_bytes, width, height);
+        } else {
+            info_ok = (stbi_info_from_memory(
+                raw_bytes.data(), static_cast<int>(raw_bytes.size()), &width, &height, &channels) != 0);
+        }
+
+        if (!info_ok || width <= 0 || height <= 0) {
+            ++tl_last_archive_import_stats.skipped_pages;
+            continue;
+        }
+
+        const bool high_res_cap = g_high_res_import_cap.load(std::memory_order_relaxed);
+        const int active_max_width = high_res_cap ? kAutoNormalizeHighResMaxWidth : kAutoNormalizeMaxWidth;
+        const uint64_t active_max_pixels = high_res_cap ? kAutoNormalizeHighResMaxPixels : kAutoNormalizeMaxPixels;
+        const bool is_webtoon = (static_cast<double>(height) > static_cast<double>(width) * 2.5);
+        const uint64_t total_px = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+        const bool oversized = is_webtoon
+            ? (width > kAutoNormalizeWebtoonMaxWidth || raw_bytes.size() > kAutoNormalizeBytesThreshold)
+            : (width > active_max_width ||
+               total_px > active_max_pixels ||
+               raw_bytes.size() > kAutoNormalizeBytesThreshold);
+        const bool needs_reencode =
+            oversized ||
+            (fmt != DetectedImageFormat::Webp &&
+             fmt != DetectedImageFormat::Jpeg &&
+             fmt != DetectedImageFormat::Png);
+
         std::string out_ext;
         std::vector<uint8_t> out_bytes;
 
-        if (fmt == DetectedImageFormat::Webp) {
-            if (!parse_webp_dimensions(raw_bytes, width, height)) {
-                throw ArchiveImportError("Archive entry '" + cand.member_name + "' is not a valid WebP image.");
-            }
-            out_ext = "webp";
-            out_bytes = std::move(raw_bytes);
-        } else if (fmt == DetectedImageFormat::Jpeg || fmt == DetectedImageFormat::Png) {
-            int channels = 0;
-            if (!stbi_info_from_memory(
-                    raw_bytes.data(), static_cast<int>(raw_bytes.size()), &width, &height, &channels) ||
-                width <= 0 || height <= 0) {
-                throw ArchiveImportError("Archive entry '" + cand.member_name + "' is not a valid image.");
-            }
-            out_ext = (fmt == DetectedImageFormat::Jpeg) ? "jpg" : "png";
+        if (!needs_reencode) {
+            out_ext = (fmt == DetectedImageFormat::Webp)
+                ? "webp"
+                : (fmt == DetectedImageFormat::Jpeg ? "jpg" : "png");
             out_bytes = std::move(raw_bytes);
         } else {
-            int channels = 0;
+            int dec_w = 0, dec_h = 0, dec_c = 0;
             StbiBuffer decoded(stbi_load_from_memory(
-                raw_bytes.data(), static_cast<int>(raw_bytes.size()), &width, &height, &channels, 0));
-            if (!decoded || width <= 0 || height <= 0) {
-                throw ArchiveImportError("Archive entry '" + cand.member_name + "' is not a valid image.");
+                raw_bytes.data(), static_cast<int>(raw_bytes.size()), &dec_w, &dec_h, &dec_c, 0));
+            std::vector<uint8_t> rgb;
+            if (decoded && dec_w > 0 && dec_h > 0) {
+                rgb = flatten_pixels_to_rgb(decoded.get(), dec_w, dec_h, dec_c);
+                decoded.reset();
+                width = dec_w;
+                height = dec_h;
+            } else if (util::decode_image_wic(raw_bytes.data(), raw_bytes.size(), 3, rgb, dec_w, dec_h) &&
+                       !rgb.empty() && dec_w > 0 && dec_h > 0) {
+                width = dec_w;
+                height = dec_h;
+            } else {
+                ++tl_last_archive_import_stats.skipped_pages;
+                continue;
             }
-            const auto rgb = flatten_pixels_to_rgb(decoded.get(), width, height, channels);
-            out_ext = "png";
-            out_bytes = encode_rgb_png(rgb.data(), width, height);
+
+            int dst_w = width;
+            int dst_h = height;
+            if (is_webtoon) {
+                if (width > kAutoNormalizeWebtoonMaxWidth) {
+                    dst_w = kAutoNormalizeWebtoonMaxWidth;
+                    dst_h = std::max(1, static_cast<int>(std::lround(
+                        static_cast<double>(height) * (static_cast<double>(kAutoNormalizeWebtoonMaxWidth) / static_cast<double>(width)))));
+                }
+            } else {
+                double scale = 1.0;
+                if (width > active_max_width) {
+                    scale = std::min(scale, static_cast<double>(active_max_width) / static_cast<double>(width));
+                }
+                const double cur_px = static_cast<double>(width) * static_cast<double>(height);
+                if (cur_px * scale * scale > static_cast<double>(active_max_pixels)) {
+                    scale = std::min(scale, std::sqrt(static_cast<double>(active_max_pixels) / cur_px));
+                }
+                if (scale < 1.0) {
+                    dst_w = std::max(1, static_cast<int>(std::lround(static_cast<double>(width) * scale)));
+                    dst_h = std::max(1, static_cast<int>(std::lround(static_cast<double>(height) * scale)));
+                }
+            }
+
+            if (dst_w != width || dst_h != height) {
+                rgb = util::resize_rgb_bilinear(rgb.data(), width, height, dst_w, dst_h);
+                width = dst_w;
+                height = dst_h;
+                ++tl_last_archive_import_stats.resized_pages;
+            } else if (oversized) {
+                ++tl_last_archive_import_stats.resized_pages;
+            }
+
+            try {
+                if (fmt == DetectedImageFormat::Jpeg) {
+                    out_ext = "jpg";
+                    out_bytes = encode_rgb_jpg(rgb.data(), width, height, 92, false);
+                } else {
+                    out_ext = "png";
+                    out_bytes = encode_rgb_png(rgb.data(), width, height);
+                }
+            } catch (...) {
+                ++tl_last_archive_import_stats.skipped_pages;
+                continue;
+            }
         }
 
         const std::string image_id = "imp_" + util::generate_uuid_hex();
@@ -1166,7 +1251,7 @@ std::vector<ExtractedArchivePage> extract_archive_pages_from_zip_handle(
             (slash == std::string::npos) ? clean_member : clean_member.substr(slash + 1);
 
         extracted.push_back({
-            static_cast<int>(idx + 1),
+            static_cast<int>(extracted.size() + 1),
             leaf_name,
             clean_member,
             image_id,
@@ -1177,11 +1262,19 @@ std::vector<ExtractedArchivePage> extract_archive_pages_from_zip_handle(
         });
     }
 
+    if (extracted.empty()) {
+        throw ArchiveImportError("No readable comic page images found inside the archive.");
+    }
+
     prune_image_cache(output_dir);
     return extracted;
 }
 
 }  // namespace
+
+std::pair<size_t, size_t> get_last_archive_import_stats() noexcept {
+    return {tl_last_archive_import_stats.resized_pages, tl_last_archive_import_stats.skipped_pages};
+}
 
 std::vector<ExtractedArchivePage> extract_archive_pages_from_file(
     const fs::path& archive_path,
@@ -1756,7 +1849,9 @@ void build_cbz_to_file(
     const fs::path& output_path,
     ExportImageFormat image_format,
     int jpeg_quality,
-    bool smart_ssim_export) {
+    bool smart_ssim_export,
+    int target_volume_mb,
+    MvbStats* mvb_stats_out) {
     if (pages.empty()) {
         throw ComicExportError("At least one page image is required to export a .cbz archive.");
     }
@@ -1766,6 +1861,7 @@ void build_cbz_to_file(
             " pages; maximum is " + std::to_string(kMaxArchivePages) + ".");
     }
 
+    VolumeBudgetController mvb(target_volume_mb, pages.size(), /*has_rendered_text=*/true);
     const size_t pad_width = std::max<size_t>(4, std::to_string(pages.size()).size());
 
     FILE* fp = nullptr;
@@ -1811,22 +1907,28 @@ void build_cbz_to_file(
         std::vector<uint8_t> reencoded;
         std::string ext;
 
+        const uint64_t page_budget = mvb.enabled() ? mvb.next_page_budget(i) : 0ULL;
+        const bool mvb_passthrough_ok = (!mvb.enabled() || raw.size() <= page_budget);
+
         // Zero-copy passthrough when target format matches source (avoids 1,500+ full pixel decodes)
-        if (image_format == ExportImageFormat::Original && fmt == DetectedImageFormat::Webp) {
+        if (mvb_passthrough_ok && image_format == ExportImageFormat::Original && fmt == DetectedImageFormat::Webp) {
             int w = 0, h = 0;
             if (!parse_webp_dimensions(raw, w, h)) {
                 throw ComicExportError("Page " + std::to_string(page_num) + " is not a valid WebP image.");
             }
             ext = "webp";
-        } else if ((image_format == ExportImageFormat::Original &&
-                    (fmt == DetectedImageFormat::Png || fmt == DetectedImageFormat::Jpeg)) ||
-                   (image_format == ExportImageFormat::Png && fmt == DetectedImageFormat::Png)) {
+            if (mvb.enabled()) mvb.record_passthrough(raw.size());
+        } else if (mvb_passthrough_ok &&
+                   ((image_format == ExportImageFormat::Original &&
+                     (fmt == DetectedImageFormat::Png || fmt == DetectedImageFormat::Jpeg)) ||
+                    (image_format == ExportImageFormat::Png && fmt == DetectedImageFormat::Png))) {
             int w = 0, h = 0, c = 0;
             if (!stbi_info_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &c) ||
                 w <= 0 || h <= 0) {
                 throw ComicExportError("Page " + std::to_string(page_num) + " is not a valid image.");
             }
             ext = (fmt == DetectedImageFormat::Jpeg) ? "jpg" : "png";
+            if (mvb.enabled()) mvb.record_passthrough(raw.size());
         } else {
             int w = 0, h = 0, channels = 0;
             StbiBuffer decoded(stbi_load_from_memory(
@@ -1835,7 +1937,16 @@ void build_cbz_to_file(
                 throw ComicExportError("Page " + std::to_string(page_num) + " is not a valid image.");
             }
             const auto rgb = flatten_pixels_to_rgb(decoded.get(), w, h, channels);
-            if (image_format == ExportImageFormat::Jpg) {
+            if (mvb.enabled()) {
+                const bool is_bw = (channels <= 2) ||
+                    (pipeline::math_inpaint::computeHaslerSusstrunkColorfulness(rgb.data(), w, h, 4) < 8.0f);
+                const bool want_jpg = (image_format == ExportImageFormat::Jpg) ||
+                    (image_format == ExportImageFormat::Original && fmt == DetectedImageFormat::Jpeg);
+                const std::string fmt_str = want_jpg ? "jpeg" : "png";
+                reencoded = mvb.encode_page(
+                    rgb.data(), w, h, is_bw, smart_ssim_export, fmt_str, jpeg_quality, i);
+                ext = want_jpg ? "jpg" : "png";
+            } else if (image_format == ExportImageFormat::Jpg) {
                 reencoded = encode_rgb_jpg(rgb.data(), w, h, jpeg_quality, smart_ssim_export);
                 ext = "jpg";
             } else {
@@ -1870,13 +1981,20 @@ void build_cbz_to_file(
     }
     mz_zip_writer_end(&zip);
     finalized = true;
+    if (mvb_stats_out) {
+        std::error_code sz_ec;
+        const uint64_t final_sz = fs::file_size(output_path, sz_ec);
+        *mvb_stats_out = mvb.finalize_stats(sz_ec ? 0ULL : final_sz);
+    }
     prune_stale_exports_dir(get_export_sessions_dir(), 2);
 }
 
 void build_pdf_to_file(
     const std::vector<DiskExportPageEntry>& pages,
     const fs::path& output_path,
-    bool smart_ssim_export) {
+    bool smart_ssim_export,
+    int target_volume_mb,
+    MvbStats* mvb_stats_out) {
     if (pages.empty()) {
         throw ComicExportError("At least one page image is required to export a .pdf document.");
     }
@@ -1885,6 +2003,7 @@ void build_pdf_to_file(
             "Cannot export " + std::to_string(pages.size()) +
             " pages; maximum is " + std::to_string(kMaxArchivePages) + ".");
     }
+    VolumeBudgetController mvb(target_volume_mb, pages.size(), /*has_rendered_text=*/true);
 
     std::ofstream ofs(output_path, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) {
@@ -1958,7 +2077,9 @@ void build_pdf_to_file(
 
         JpegHeaderInfo jpeg_info{};
         int probe_w = 0, probe_h = 0, probe_c = 0;
-        if (fmt == DetectedImageFormat::Jpeg &&
+        const uint64_t page_budget = mvb.enabled() ? mvb.next_page_budget(i) : 0ULL;
+        if ((!mvb.enabled() || raw.size() <= page_budget) &&
+            fmt == DetectedImageFormat::Jpeg &&
             parse_jpeg_header(raw, jpeg_info) &&
             stbi_info_from_memory(raw.data(), static_cast<int>(raw.size()), &probe_w, &probe_h, &probe_c)) {
             img_w = jpeg_info.width;
@@ -1974,6 +2095,26 @@ void build_pdf_to_file(
             }
             stream_ptr = raw.data();
             stream_len = raw.size();
+            if (mvb.enabled()) mvb.record_passthrough(raw.size());
+        } else if (mvb.enabled()) {
+            int w = 0, h = 0, channels = 0;
+            StbiBuffer decoded(stbi_load_from_memory(
+                raw.data(), static_cast<int>(raw.size()), &w, &h, &channels, 0));
+            if (!decoded || w <= 0 || h <= 0) {
+                throw ComicExportError("Page " + std::to_string(page_num) + " is not a valid image.");
+            }
+            const auto rgb = flatten_pixels_to_rgb(decoded.get(), w, h, channels);
+            const bool is_bw = (channels <= 2) ||
+                (pipeline::math_inpaint::computeHaslerSusstrunkColorfulness(rgb.data(), w, h, 4) < 8.0f);
+            int out_w = w, out_h = h;
+            compressed_buf = mvb.encode_page(
+                rgb.data(), w, h, is_bw, smart_ssim_export, "jpeg", 95, i, &out_w, &out_h);
+            img_w = out_w;
+            img_h = out_h;
+            filter = "/DCTDecode";
+            color_space = (is_bw && smart_ssim_export) ? "/DeviceGray" : "/DeviceRGB";
+            stream_ptr = compressed_buf.data();
+            stream_len = compressed_buf.size();
         } else {
             int w = 0, h = 0, channels = 0;
             StbiBuffer decoded(stbi_load_from_memory(
@@ -2076,6 +2217,9 @@ void build_pdf_to_file(
     }
     const uint64_t xref_offset = bytes_written;
     write_str("xref\n0 " + std::to_string(total_objects + 1) + "\n");
+    if (mvb_stats_out) {
+        *mvb_stats_out = mvb.finalize_stats(bytes_written);
+    }
     write_str("0000000000 65535 f \n");
     for (size_t obj_id = 1; obj_id <= total_objects; ++obj_id) {
         char line[32]{};
@@ -2140,6 +2284,264 @@ std::vector<uint8_t> build_zip_from_named_buffers(
         static_cast<const uint8_t*>(out_buf) + out_size);
     mz_free(out_buf);
     return result;
+}
+
+void set_import_upscale_preset(const std::string& preset) noexcept {
+    const std::string p = util::to_lower_ascii(util::trim_ascii(preset));
+    g_high_res_import_cap.store(
+        (p == "collector" || p == "archival" || p == "high" || p == "max"),
+        std::memory_order_relaxed);
+}
+
+// -----------------------------------------------------------------------------
+// MVB v2: Global Format-Preserving Volume Rate Controller
+// -----------------------------------------------------------------------------
+
+VolumeBudgetController::VolumeBudgetController(
+    int target_volume_mb,
+    size_t total_pages,
+    bool has_rendered_text)
+    : target_mb_(std::clamp(target_volume_mb, 0, 100000)),
+      target_total_bytes_(static_cast<uint64_t>(std::clamp(target_volume_mb, 0, 100000)) * 1024ULL * 1024ULL),
+      total_pages_(std::max<size_t>(1, total_pages)),
+      base_budget_(target_total_bytes_ / std::max<size_t>(1, total_pages)),
+      has_rendered_text_(has_rendered_text) {
+    probe_buf_.reserve(256ULL * 1024ULL);
+}
+
+uint64_t VolumeBudgetController::next_page_budget(size_t page_index) const noexcept {
+    if (target_total_bytes_ == 0) return 0ULL;
+    const size_t rem_pages = (page_index < total_pages_) ? (total_pages_ - page_index) : 1ULL;
+    const uint64_t rem_bytes = (target_total_bytes_ > bytes_written_)
+        ? (target_total_bytes_ - bytes_written_)
+        : (base_budget_ / 2ULL);
+    const uint64_t dyn = rem_bytes / rem_pages;
+    const uint64_t lo = std::max<uint64_t>(4096ULL, base_budget_ / 2ULL);
+    const uint64_t hi = std::max<uint64_t>(lo, base_budget_ * 2ULL);
+    return std::clamp(dyn, lo, hi);
+}
+
+MvbStats VolumeBudgetController::finalize_stats(uint64_t final_archive_bytes) const noexcept {
+    MvbStats s;
+    s.target_mb = target_mb_;
+    const uint64_t final_b = (final_archive_bytes > 0) ? final_archive_bytes : bytes_written_;
+    s.final_mb = static_cast<double>(final_b) / (1024.0 * 1024.0);
+    s.full_quality_pages = full_quality_pages_;
+    s.tuned_pages = tuned_pages_;
+    s.resized_pages = resized_pages_;
+    return s;
+}
+
+std::vector<uint8_t> VolumeBudgetController::encode_page(
+    const uint8_t* rgb,
+    int width,
+    int height,
+    bool is_bw,
+    bool auto_grayscale,
+    const std::string& format,
+    int max_quality,
+    size_t page_index,
+    int* out_width,
+    int* out_height) {
+    if (out_width) *out_width = width;
+    if (out_height) *out_height = height;
+    if (!rgb || width <= 0 || height <= 0) return {};
+
+    const std::string fmt = util::to_lower_ascii(util::trim_ascii(format));
+    const bool is_png = (fmt == "png");
+    const bool use_gray = (is_bw && auto_grayscale);
+    const int q_max = std::clamp(max_quality, 60, 100);
+    const uint64_t page_budget = next_page_budget(page_index);
+
+    auto write_cb = [](void* context, void* data, int size) {
+        auto* vec = static_cast<std::vector<uint8_t>*>(context);
+        const auto* ptr = static_cast<const uint8_t*>(data);
+        vec->insert(vec->end(), ptr, ptr + size);
+    };
+
+    auto to_gray = [](const uint8_t* src, int w, int h) {
+        std::vector<uint8_t> g;
+        pipeline::math_inpaint::rgbToGray8(src, w, h, g);
+        return g;
+    };
+
+    auto downscale_rgb = [](const uint8_t* src, int sw, int sh, int dw, int dh) {
+        std::vector<uint8_t> dst(static_cast<size_t>(dw) * static_cast<size_t>(dh) * 3ULL);
+        for (int dy = 0; dy < dh; ++dy) {
+            const int y0 = static_cast<int>((static_cast<int64_t>(dy) * sh) / dh);
+            const int y1 = std::max(y0 + 1, std::min(sh, static_cast<int>(((static_cast<int64_t>(dy + 1) * sh) + dh - 1) / dh)));
+            uint8_t* drow = dst.data() + static_cast<size_t>(dy) * static_cast<size_t>(dw) * 3ULL;
+            for (int dx = 0; dx < dw; ++dx) {
+                const int x0 = static_cast<int>((static_cast<int64_t>(dx) * sw) / dw);
+                const int x1 = std::max(x0 + 1, std::min(sw, static_cast<int>(((static_cast<int64_t>(dx + 1) * sw) + dw - 1) / dw)));
+                uint32_t sr = 0, sg = 0, sb = 0;
+                const uint32_t cnt = static_cast<uint32_t>((y1 - y0) * (x1 - x0));
+                for (int sy = y0; sy < y1; ++sy) {
+                    const uint8_t* srow = src + static_cast<size_t>(sy) * static_cast<size_t>(sw) * 3ULL;
+                    for (int sx = x0; sx < x1; ++sx) {
+                        sr += srow[sx * 3 + 0];
+                        sg += srow[sx * 3 + 1];
+                        sb += srow[sx * 3 + 2];
+                    }
+                }
+                const uint32_t half = cnt >> 1;
+                drow[dx * 3 + 0] = static_cast<uint8_t>((sr + half) / cnt);
+                drow[dx * 3 + 1] = static_cast<uint8_t>((sg + half) / cnt);
+                drow[dx * 3 + 2] = static_cast<uint8_t>((sb + half) / cnt);
+            }
+        }
+        return dst;
+    };
+
+    auto posterize_into = [&](const uint8_t* src, size_t len, int bits) {
+        post_buf_.resize(len);
+        const int shift = 8 - bits;
+        const uint8_t mask = static_cast<uint8_t>(0xFFU << shift);
+        const uint8_t half = static_cast<uint8_t>(1U << (shift - 1));
+        for (size_t i = 0; i < len; ++i) {
+            const uint32_t v = std::min<uint32_t>(255U, static_cast<uint32_t>(src[i]) + half);
+            post_buf_[i] = static_cast<uint8_t>(v & mask);
+        }
+    };
+
+    if (is_png) {
+        std::vector<uint8_t> gray;
+        if (use_gray) gray = to_gray(rgb, width, height);
+
+        auto encode_png_into = [&](const uint8_t* px, int w, int h, int comp, std::vector<uint8_t>& out_buf) {
+            out_buf.clear();
+            stbi_write_png_to_func(write_cb, &out_buf, w, h, comp, px, w * comp);
+        };
+
+        std::vector<uint8_t> encoded;
+        encoded.reserve(256ULL * 1024ULL);
+        encode_png_into(use_gray ? gray.data() : rgb, width, height, use_gray ? 1 : 3, encoded);
+
+        if (!enabled() || encoded.size() <= page_budget) {
+            ++full_quality_pages_;
+            bytes_written_ += encoded.size();
+            return encoded;
+        }
+
+        // Adaptive bit-depth posterization ladder: 6-bit -> 5-bit -> 4-bit (preserves .png)
+        // (stbi_write_png_compression_level = 1 is configured once at startup in main.cpp)
+        const uint8_t* base_px = use_gray ? gray.data() : rgb;
+        const size_t base_len = static_cast<size_t>(width) * static_cast<size_t>(height) * (use_gray ? 1ULL : 3ULL);
+        const int comp = use_gray ? 1 : 3;
+        std::vector<uint8_t> best = std::move(encoded);
+        for (int bits : {6, 5, 4}) {
+            posterize_into(base_px, base_len, bits);
+            encode_png_into(post_buf_.data(), width, height, comp, probe_buf_);
+            if (probe_buf_.size() < best.size()) {
+                best.assign(probe_buf_.begin(), probe_buf_.end());
+            }
+            if (best.size() <= page_budget) {
+                ++tuned_pages_;
+                bytes_written_ += best.size();
+                return best;
+            }
+        }
+
+        // Last-Resort Scale Guard (floor 960 px width unless already smaller)
+        if (best.size() > static_cast<uint64_t>(static_cast<double>(page_budget) * 1.10) && width > 960) {
+            const double scale = std::clamp(
+                std::sqrt(static_cast<double>(page_budget) / static_cast<double>(std::max<size_t>(1, best.size()))),
+                0.45, 0.95);
+            const int nw = std::max(960, static_cast<int>(std::lround(width * scale)));
+            const int nh = std::max(64, static_cast<int>(std::lround(height * (static_cast<double>(nw) / width))));
+            if (nw < width) {
+                auto small_rgb = downscale_rgb(rgb, width, height, nw, nh);
+                std::vector<uint8_t> small_px = use_gray ? to_gray(small_rgb.data(), nw, nh) : std::move(small_rgb);
+                posterize_into(small_px.data(), small_px.size(), 5);
+                encode_png_into(post_buf_.data(), nw, nh, comp, probe_buf_);
+                if (probe_buf_.size() < best.size()) {
+                    if (out_width) *out_width = nw;
+                    if (out_height) *out_height = nh;
+                    ++resized_pages_;
+                    bytes_written_ += probe_buf_.size();
+                    return std::vector<uint8_t>(probe_buf_.begin(), probe_buf_.end());
+                }
+            }
+        }
+
+        ++tuned_pages_;
+        bytes_written_ += best.size();
+        return best;
+    }
+
+    // Lossy (JPEG / WebP)
+    std::vector<uint8_t> gray;
+    if (use_gray) gray = to_gray(rgb, width, height);
+
+    auto encode_jpg_into = [&](const uint8_t* px, int w, int h, int comp, int q, std::vector<uint8_t>& out_buf) {
+        out_buf.clear();
+        stbi_write_jpg_to_func(write_cb, &out_buf, w, h, comp, px, q);
+    };
+
+    const uint8_t* base_px = use_gray ? gray.data() : rgb;
+    const int comp = use_gray ? 1 : 3;
+    std::vector<uint8_t> encoded;
+    encoded.reserve(256ULL * 1024ULL);
+    encode_jpg_into(base_px, width, height, comp, q_max, encoded);
+
+    if (!enabled() || encoded.size() <= page_budget) {
+        ++full_quality_pages_;
+        bytes_written_ += encoded.size();
+        return encoded;
+    }
+
+    // 4-step binary search across [q_floor .. 95] reusing probe_buf_
+    const int q_floor = has_rendered_text_ ? 72 : 55;
+    int lo = q_floor;
+    int hi = std::clamp(q_max, q_floor, 95);
+    std::vector<uint8_t> best_fit;
+    std::vector<uint8_t> floor_buf;
+    for (int step = 0; step < 4 && lo <= hi; ++step) {
+        const int mid = (lo + hi) / 2;
+        encode_jpg_into(base_px, width, height, comp, mid, probe_buf_);
+        if (probe_buf_.size() <= page_budget) {
+            best_fit.assign(probe_buf_.begin(), probe_buf_.end());
+            lo = mid + 1;
+        } else {
+            floor_buf.assign(probe_buf_.begin(), probe_buf_.end());
+            hi = mid - 1;
+        }
+    }
+
+    if (!best_fit.empty()) {
+        ++tuned_pages_;
+        bytes_written_ += best_fit.size();
+        return best_fit;
+    }
+
+    if (floor_buf.empty()) {
+        encode_jpg_into(base_px, width, height, comp, q_floor, floor_buf);
+    }
+
+    // Last-Resort Scale Guard if even q_floor exceeds page_budget * 1.10
+    if (floor_buf.size() > static_cast<uint64_t>(static_cast<double>(page_budget) * 1.10) && width > 960) {
+        const double scale = std::clamp(
+            std::sqrt(static_cast<double>(page_budget) / static_cast<double>(std::max<size_t>(1, floor_buf.size()))),
+            0.45, 0.95);
+        const int nw = std::max(960, static_cast<int>(std::lround(width * scale)));
+        const int nh = std::max(64, static_cast<int>(std::lround(height * (static_cast<double>(nw) / width))));
+        if (nw < width) {
+            auto small_rgb = downscale_rgb(rgb, width, height, nw, nh);
+            std::vector<uint8_t> small_px = use_gray ? to_gray(small_rgb.data(), nw, nh) : std::move(small_rgb);
+            encode_jpg_into(small_px.data(), nw, nh, comp, 78, probe_buf_);
+            if (probe_buf_.size() < floor_buf.size()) {
+                if (out_width) *out_width = nw;
+                if (out_height) *out_height = nh;
+                ++resized_pages_;
+                bytes_written_ += probe_buf_.size();
+                return std::vector<uint8_t>(probe_buf_.begin(), probe_buf_.end());
+            }
+        }
+    }
+
+    ++tuned_pages_;
+    bytes_written_ += floor_buf.size();
+    return floor_buf;
 }
 
 }  // namespace mangaflow
