@@ -32,7 +32,7 @@ Download the latest portable archive from [Releases](https://github.com/HoldMyAs
 ### 2. 7 One-Click Comic Presets (`Settings → 02 Presets`)
 
 - Instant optimal **Pipeline + Translation + Typesetting** profiles for **Manga (`JP` / `KR` / `CN`)**, **Manhwa (`KR` / `CN`)**, and **Manhua (`CN` / `KR`)**.
-- **Safe Profile Switching:** Applying a preset updates source language, reading order, detector precision, OCR, inpainting model (with automatic `aot-inpainting` → `lama-standard` fallback), furigana masking, honorifics policy, tone, and hyphenation—**never** overwriting your active LLM provider, API keys, selected model, target language, glossary, or custom instructions.
+- **Safe Profile Switching:** Applying a preset updates source language, reading order, detector precision, OCR, inpainting model (with automatic `aot-inpainting` → `lama-standard` fallback), furigana masking, honorifics policy, tone, and hyphenation **never** overwriting your active LLM provider, API keys, selected model, target language, glossary, or custom instructions.
 
 ### 3. AI Upscaler Studio & Vintage Scan Restoration (`Settings → 07 Upscale`)
 
