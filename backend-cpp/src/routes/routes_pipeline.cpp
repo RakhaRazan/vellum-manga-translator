@@ -290,8 +290,8 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
         }
 
         // Auto-resolve Detector Engine v2:
-        //   1. ./models/vellum-det-yolo11m-seg-1024-fp16.onnx (or -int8.onnx on CPU-only)
-        //   2. comictextdetector.pt.onnx
+        //   1. ./models/vellum-det-yolo11m-seg-1024-fp16/vellum-det-yolo11m-seg-1024-fp16.onnx (or -int8 on CPU-only)
+        //   2. ./models/comic-text-detector/comictextdetector.pt.onnx
         const std::string det_selector = !opts.detection_model.empty() ? opts.detection_model : opts.detector_backend;
         const std::string sel_lower = util::to_lower_ascii(det_selector);
 

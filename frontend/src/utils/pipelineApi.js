@@ -89,7 +89,7 @@ export function sanitizeWindowsFilename(name, fallback = 'export') {
 }
 
 export function formatBatchExportFilename(pattern, stem, ext) {
-  const cleanStem = String(stem || 'vellum').trim() || 'vellum';
+  const cleanStem = sanitizeWindowsFilename(stem, 'vellum');
   const rawPattern = String(pattern || '{name}').trim() || '{name}';
   let out = rawPattern.replace(/\{name\}/gi, cleanStem);
   out = out.replace(/\.(cbz|pdf)$/i, '');

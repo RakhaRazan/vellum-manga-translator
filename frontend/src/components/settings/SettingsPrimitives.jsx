@@ -2,6 +2,7 @@ import {
   HardDrive,
   Languages,
   Loader2,
+  Maximize2,
   Monitor,
   Moon,
   Palette,

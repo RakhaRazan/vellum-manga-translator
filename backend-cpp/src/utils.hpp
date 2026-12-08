@@ -206,6 +206,12 @@ inline fs::path get_portable_root_dir() {
         cursor = parent;
     }
 
+    if (is_dir_writable(exe_dir)) {
+        return exe_dir;
+    }
+    if (const fs::path fallback = local_appdata_fallback(); !fallback.empty()) {
+        return fallback;
+    }
     return exe_dir;
 }
 

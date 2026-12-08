@@ -163,7 +163,8 @@ std::vector<Point2f> simplifyClosedOnce(const std::vector<Point2f>& poly, double
 }
 
 // Extract ordered outer boundary contour (Moore-Neighbor tracing) of a binary mask (w x h).
-// Returned points are in page coordinates (offset by mask_rect.x1, mask_rect.y1).
+// Filters to the largest 4-connected foreground component first so top-left speckles never
+// hijack contour tracing. Returned points are in page coordinates (offset by mask_rect.x1, mask_rect.y1).
 std::vector<Point2f> extractOuterContour(
     const uint8_t* mask,
     int w,
@@ -172,22 +173,60 @@ std::vector<Point2f> extractOuterContour(
     int offset_y) {
     if (!mask || w <= 0 || h <= 0) return {};
 
-    int sx = -1, sy = -1;
-    for (int y = 0; y < h && sx < 0; ++y) {
+    // Filter to the largest 4-connected foreground component before Moore-Neighbor tracing
+    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+    std::vector<int32_t> comp_id(total, 0);
+    std::vector<int> bfs_q;
+    bfs_q.reserve(std::min<size_t>(total, 4096ULL));
+    static constexpr int kDx4[4] = {-1, 1, 0, 0};
+    static constexpr int kDy4[4] = {0, 0, -1, 1};
+
+    int32_t next_id = 0;
+    int32_t best_id = 0;
+    size_t best_size = 0;
+    int best_sx = -1, best_sy = -1;
+
+    for (int y = 0; y < h; ++y) {
         const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
         for (int x = 0; x < w; ++x) {
-            if (mask[row + static_cast<size_t>(x)] != 0) {
-                sx = x;
-                sy = y;
-                break;
+            const size_t idx = row + static_cast<size_t>(x);
+            if (mask[idx] == 0 || comp_id[idx] != 0) continue;
+            ++next_id;
+            comp_id[idx] = next_id;
+            bfs_q.clear();
+            bfs_q.push_back(static_cast<int>(idx));
+            size_t head = 0;
+            while (head < bfs_q.size()) {
+                const int cur = bfs_q[head++];
+                const int cx = cur % w;
+                const int cy = cur / w;
+                for (int k = 0; k < 4; ++k) {
+                    const int nx = cx + kDx4[k];
+                    const int ny = cy + kDy4[k];
+                    if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+                    const size_t nidx = static_cast<size_t>(ny) * static_cast<size_t>(w) + static_cast<size_t>(nx);
+                    if (mask[nidx] != 0 && comp_id[nidx] == 0) {
+                        comp_id[nidx] = next_id;
+                        bfs_q.push_back(static_cast<int>(nidx));
+                    }
+                }
+            }
+            if (bfs_q.size() > best_size) {
+                best_size = bfs_q.size();
+                best_id = next_id;
+                best_sx = x;
+                best_sy = y;
             }
         }
     }
-    if (sx < 0) return {};
+    if (best_sx < 0 || best_id <= 0) return {};
+
+    const int sx = best_sx;
+    const int sy = best_sy;
 
     auto isFg = [&](int x, int y) noexcept -> bool {
         if (x < 0 || x >= w || y < 0 || y >= h) return false;
-        return mask[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] != 0;
+        return comp_id[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] == best_id;
     };
 
     // Clockwise 8-neighborhood offsets starting from West (left)
@@ -1130,7 +1169,14 @@ std::vector<std::vector<Point2f>> computePageRoomPolygons(
             auto polys = partitionBubbleRooms(
                 bmask.data(), roi, local_seeds, enable_waist_cut, 0.001, 32);
             for (size_t k = 0; k < members.size(); ++k) {
-                out[members[k]] = std::move(polys[k]);
+                const auto& tb = text_blocks[members[k]].bbox;
+                const double bbox_area = static_cast<double>(std::max<int64_t>(1, tb.area()));
+                const double poly_area = std::abs(signedPolygonArea(polys[k]));
+                if (polys[k].size() < 3 || poly_area < bbox_area * 0.22) {
+                    out[members[k]] = makeBoxPoly(tb);
+                } else {
+                    out[members[k]] = std::move(polys[k]);
+                }
             }
         } else {
             for (size_t mi : members) {

@@ -808,6 +808,10 @@ export function normalizeOptionalThreshold(value) {
   return null;
 }
 
+export const DEFAULT_UPSCALE_BW_MODEL = 'upscale-bw-mangajanai-2x';
+export const DEFAULT_UPSCALE_COLOR_MODEL = 'upscale-color-realesrgan-anime';
+export const DEFAULT_UPSCALE_TILE_SIZE = 256;
+
 export const DEFAULT_PIPELINE_CONFIG = {
   apiBaseUrl: DEFAULT_API_BASE_URL,
   provider: 'none',
@@ -3977,6 +3981,35 @@ export const useEditorStore = create((set, get) => ({
       default_align: t.defaultAlign || 'center',
       all_caps: Boolean(t.allCaps),
       auto_tilt_text: Boolean(t.autoTiltText ?? false),
+      upscale_mode: ['off', 'export_only', 'after_translate'].includes(p.upscaleMode)
+        ? p.upscaleMode
+        : 'export_only',
+      upscale_preset: ['compact', 'commercial', 'collector', 'archival'].includes(p.upscalePreset)
+        ? p.upscalePreset
+        : 'commercial',
+      upscale_model_routing: ['auto', 'force_bw', 'force_color', 'classic'].includes(p.upscaleRouting)
+        ? p.upscaleRouting
+        : 'auto',
+      upscale_bw_model: p.upscaleBwModel || DEFAULT_UPSCALE_BW_MODEL,
+      upscale_color_model: p.upscaleColorModel || DEFAULT_UPSCALE_COLOR_MODEL,
+      upscale_smart_skip: Boolean(p.upscaleSmartSkip ?? true),
+      upscale_format: ['jpeg', 'webp', 'png'].includes(p.upscaleOutputFormat)
+        ? p.upscaleOutputFormat
+        : 'webp',
+      upscale_quality: Math.min(100, Math.max(50, Math.round(Number(p.upscaleQuality ?? 88)))),
+      upscale_auto_grayscale: Boolean(p.upscaleAutoGrayscaleBw ?? true),
+      upscale_zero_chroma: Boolean(p.upscaleZeroChromaGuard ?? true),
+      upscale_tile_size: Number(p.upscaleTileSize) >= 384 ? 512 : 256,
+      upscale_auto_levels: Boolean(p.upscaleAutoLevels ?? false),
+      upscale_demoire: Boolean(p.upscaleDemoire ?? false),
+      upscale_auto_crop: Boolean(p.upscaleAutoCrop ?? false),
+      upscale_split_spreads: Boolean(p.upscaleSplitSpreads ?? false),
+      upscale_split_order: ['rtl', 'ltr'].includes(p.upscaleSplitOrder) ? p.upscaleSplitOrder : 'rtl',
+      upscale_join_spreads: Boolean(p.upscaleJoinSpreads ?? false),
+      upscale_target_volume_mb: Math.min(
+        100000,
+        Math.max(0, Math.round(Number(p.upscaleTargetVolumeMb ?? 0)))
+      ),
     };
   },
 
@@ -4295,6 +4328,25 @@ export const useEditorStore = create((set, get) => ({
       state.resolvedTheme === resolvedTheme ? state : { resolvedTheme }
     );
   },
+
+  setPageUpscaleOverride: (pageId, overrideMode) =>
+    set((state) => {
+      const valid = ['auto', 'force_bw', 'force_color', 'skip'].includes(overrideMode)
+        ? overrideMode
+        : 'auto';
+      const pages = state.pages.map((p) =>
+        p.id === pageId ? { ...p, upscaleOverride: valid } : p
+      );
+      return { pages };
+    }),
+
+  setPagePreUpscaleUrl: (pageId, preUpscaleUrl) =>
+    set((state) => {
+      const pages = state.pages.map((p) =>
+        p.id === pageId ? { ...p, preUpscaleUrl: preUpscaleUrl || null } : p
+      );
+      return { pages };
+    }),
 }));
 
 /**

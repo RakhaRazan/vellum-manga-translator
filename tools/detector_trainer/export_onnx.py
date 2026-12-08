@@ -132,9 +132,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    fp32_out = out_dir / f"{args.prefix}-fp32.onnx"
-    fp16_out = out_dir / f"{args.prefix}-fp16.onnx"
-    int8_out = out_dir / f"{args.prefix}-int8.onnx"
+    fp32_out = out_dir / f"{args.prefix}-fp32" / f"{args.prefix}-fp32.onnx"
+    fp16_out = out_dir / f"{args.prefix}-fp16" / f"{args.prefix}-fp16.onnx"
+    int8_out = out_dir / f"{args.prefix}-int8" / f"{args.prefix}-int8.onnx"
+    for p in (fp32_out, fp16_out, int8_out):
+        p.parent.mkdir(parents=True, exist_ok=True)
 
     print(f"[export_onnx] Exporting {ckpt} -> static {args.imgsz}x{args.imgsz} FP32 ONNX (opset={args.opset}, nms=False)...")
     model = YOLO(str(ckpt))

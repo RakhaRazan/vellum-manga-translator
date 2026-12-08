@@ -98,6 +98,14 @@ struct RapidOcrPaths {
     std::filesystem::path cls_model_path;
 };
 
+struct ResolvedUpscaleModel {
+    std::string model_id;
+    std::string name;
+    std::string role;  // "bw" | "color" | "auto"
+    std::filesystem::path model_path;
+    std::string source;
+};
+
 struct OrtSessionHandle {
     std::unique_ptr<Ort::Session> session;
     std::string active_provider = "CPUExecutionProvider";
@@ -147,6 +155,9 @@ public:
         const nlohmann::json& active_settings = nlohmann::json::object()) const;
 
     // Model resolvers (prefer requested model; optional fallback when allow_fallback=true)
+    std::optional<std::filesystem::path> resolve_yolo_model(
+        bool prefer_int8 = false,
+        std::string* source_out = nullptr) const;
     std::optional<ResolvedDetectorModel> resolve_detector_model(
         const std::string& preferred_backend = "auto",
         bool allow_fallback = false) const;
@@ -159,6 +170,11 @@ public:
     std::optional<ResolvedHayaiOcrModel> resolve_hayai_ocr_models() const;
     std::optional<ResolvedPaddleOcrVlGguf> resolve_paddleocr_vl_gguf() const;
     std::optional<RapidOcrPaths> resolve_rapidocr_paths(const std::string& language = "zh") const;
+    std::optional<ResolvedUpscaleModel> resolve_upscale_model(
+        const std::string& preferred_id = "auto",
+        const std::string& role_hint = "bw",
+        bool allow_fallback = true) const;
+    nlohmann::json list_upscale_models_json(bool force_cpu = false) const;
 
     // Upscaler model discovery & resolution (`./models/upscale/*.onnx`)
     nlohmann::json list_upscale_models_json() const;

@@ -542,6 +542,21 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
             if (body.contains("jpeg_quality") && body["jpeg_quality"].is_number()) {
                 st.jpeg_quality = std::max(50, std::min(100, body["jpeg_quality"].get<int>()));
             }
+            const json settings = ctx.settings_manager.load();
+            st.auto_grayscale = body.value("auto_grayscale", settings.value("upscale_auto_grayscale", true));
+            const int target_volume_mb = std::clamp(
+                body.contains("target_volume_mb") && body["target_volume_mb"].is_number()
+                    ? body["target_volume_mb"].get<int>()
+                    : settings.value("upscale_target_volume_mb", 0),
+                0, 100000);
+            const size_t total_pages = (body.contains("total_pages") && body["total_pages"].is_number())
+                ? static_cast<size_t>(std::max(1, body["total_pages"].get<int>()))
+                : 1ULL;
+            if (target_volume_mb > 0) {
+                st.mvb_controller = std::make_shared<VolumeBudgetController>(
+                    target_volume_mb, total_pages, /*has_rendered_text=*/true);
+                st.mvb_mutex = std::make_shared<std::mutex>();
+            }
 
             st.session_dir = get_export_sessions_dir() / util::utf8_to_wide(st.id);
             std::error_code ec;
@@ -630,6 +645,12 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
 
             fs::path session_dir;
             int assigned_index = 0;
+            std::shared_ptr<VolumeBudgetController> mvb_ctrl;
+            std::shared_ptr<std::mutex> mvb_mtx;
+            ExportImageFormat sess_img_fmt = ExportImageFormat::Original;
+            bool sess_is_pdf = false;
+            int sess_jpeg_quality = 95;
+            bool sess_auto_gray = true;
             {
                 std::lock_guard<std::mutex> lock(ctx.export_sessions_mutex);
                 auto it = ctx.export_sessions.find(sid);
@@ -641,6 +662,12 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
                 assigned_index = (page_index >= 0)
                     ? page_index
                     : (it->second.pages.empty() ? 0 : (it->second.pages.rbegin()->first + 1));
+                mvb_ctrl = it->second.mvb_controller;
+                mvb_mtx = it->second.mvb_mutex;
+                sess_img_fmt = it->second.image_format;
+                sess_is_pdf = (it->second.format == "pdf");
+                sess_jpeg_quality = it->second.jpeg_quality;
+                sess_auto_gray = it->second.auto_grayscale;
             }
 
             char fname_buf[64]{};
@@ -690,6 +717,7 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
                     write_ptr,
                     write_len,
                     &write_err)) {
+                std::vector<uint8_t>().swap(controlled_bytes);
                 send_json(res, {{"detail", "Failed to write export page to disk: " + write_err}}, 500);
                 return;
             }
@@ -791,6 +819,12 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
                     send_json(res, {{"detail", "Finalized export file is missing or empty."}}, 500);
                     return;
                 }
+
+                const MvbStats mvb_stats = mvb_active
+                    ? st.mvb_controller->stats(file_size)
+                    : MvbStats{};
+                st.mvb_controller.reset();
+                st.mvb_mutex.reset();
 
                 bool return_url = req.has_param("return_url") &&
                     parse_bool_param(req.get_param_value("return_url"), false);

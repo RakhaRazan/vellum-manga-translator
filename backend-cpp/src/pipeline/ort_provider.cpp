@@ -265,6 +265,30 @@ void enable_shared_env_allocators(Ort::SessionOptions& opts) noexcept {
     }
 }
 
+int recommended_cpu_intra_op_threads() noexcept {
+    const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    if (hw >= 8) {
+        return std::max(1, hw / 2);
+    }
+    return std::max(1, hw - 1);
+}
+
+void configure_session_options(Ort::SessionOptions& opts, bool is_gpu_session) noexcept {
+    try {
+        opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        opts.EnableMemPattern();
+        opts.EnableCpuMemArena();
+        opts.SetInterOpNumThreads(1);
+        if (!is_gpu_session) {
+            opts.SetIntraOpNumThreads(recommended_cpu_intra_op_threads());
+        } else {
+            opts.SetIntraOpNumThreads(std::min(2, recommended_cpu_intra_op_threads()));
+        }
+        enable_shared_env_allocators(opts);
+    } catch (...) {
+    }
+}
+
 Ort::RunOptions make_shrink_run_options(bool shrink_cpu, bool shrink_gpu) noexcept {
     Ort::RunOptions ro;
     try {
@@ -458,11 +482,38 @@ HardwareCapabilities detect_hardware_capabilities(bool force_cpu) {
         std::find(caps.available_providers.begin(), caps.available_providers.end(), "DmlExecutionProvider") !=
         caps.available_providers.end();
 
-    // Dual-core runtime awareness: detect sibling CUDA core and DirectML core under `Vellum_Runtime/`
-    // so both `CUDA` and `DirectML` buttons remain selectable when both cores are deployed.
+    // Dual-core runtime awareness: resolve runtime_dir symmetrically from exe_dir
+    // so both `CUDA` and `DirectML` buttons remain selectable regardless of which core is running.
     {
         std::error_code ec;
-        const auto rt_dir = util::get_portable_root_dir() / L"Vellum_Runtime";
+        std::filesystem::path rt_dir;
+        std::wstring exe_buf(MAX_PATH, L'\0');
+        while (true) {
+            const DWORD len = GetModuleFileNameW(
+                nullptr, exe_buf.data(), static_cast<DWORD>(exe_buf.size()));
+            if (len == 0) {
+                exe_buf.clear();
+                break;
+            }
+            if (len < exe_buf.size()) {
+                exe_buf.resize(static_cast<size_t>(len));
+                break;
+            }
+            exe_buf.resize(exe_buf.size() * 2);
+        }
+        if (!exe_buf.empty()) {
+            const std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
+            const std::string dir_name = util::to_lower_ascii(util::wide_to_utf8(exe_dir.filename().wstring()));
+            if (dir_name == "dml") {
+                rt_dir = exe_dir.parent_path();
+            } else if (dir_name == "vellum_runtime") {
+                rt_dir = exe_dir;
+            } else {
+                rt_dir = util::get_portable_root_dir() / L"Vellum_Runtime";
+            }
+        } else {
+            rt_dir = util::get_portable_root_dir() / L"Vellum_Runtime";
+        }
         const auto dml_dir = rt_dir / L"dml";
         if (!caps.directml_available) {
             const bool has_dml_core =
@@ -474,10 +525,8 @@ HardwareCapabilities detect_hardware_capabilities(bool force_cpu) {
         }
         if (!caps.cuda_available && caps.cuda_driver_present) {
             const bool has_cuda_core =
-                (std::filesystem::is_regular_file(rt_dir / L"Vellum_Core.exe", ec) ||
-                 std::filesystem::is_regular_file(rt_dir / L"Vellum.exe", ec)) &&
-                std::filesystem::is_regular_file(rt_dir / L"onnxruntime_providers_cuda.dll", ec) &&
-                std::filesystem::is_regular_file(rt_dir / L"cudnn64_9.dll", ec);
+                std::filesystem::is_regular_file(rt_dir / L"Vellum_Core.exe", ec) &&
+                std::filesystem::is_regular_file(rt_dir / L"onnxruntime_providers_cuda.dll", ec);
             if (has_cuda_core) {
                 caps.cuda_available = true;
                 caps.cuda_unavailable_reason.clear();

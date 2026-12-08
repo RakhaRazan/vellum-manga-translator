@@ -39,6 +39,7 @@ import useEditorStore, {
   bindSystemThemeListener,
   ensurePageFontsLoaded,
   getPageQcFlags,
+  safeRevokeBlobUrl,
 } from './store/useEditorStore.js';
 
 import {
@@ -145,6 +146,7 @@ export default function App() {
   const [isBatchQueueOpen, setIsBatchQueueOpen] = useState(false);
   const [batchQueueMode, setBatchQueueMode] = useState('tl');
   const [isBatchQueueMinimized, setIsBatchQueueMinimized] = useState(false);
+  const [batchQueueMode, setBatchQueueMode] = useState('tl'); // 'tl' | 'tl_upscale' | 'upscale'
   const [queueItems, setQueueItems] = useState(() => loadPersistedQueueItems());
   const [queueRunMode, setQueueRunMode] = useState(
     () => loadPersistedQueuePrefs().runMode || 'review'
@@ -222,6 +224,7 @@ export default function App() {
     removePage,
     reorderPages,
     togglePageFlag,
+    setPageUpscaleOverride,
     splitPageIntoTwo,
     updatePage,
     setPageStatus,
@@ -260,6 +263,7 @@ export default function App() {
       removePage: s.removePage,
       reorderPages: s.reorderPages,
       togglePageFlag: s.togglePageFlag,
+      setPageUpscaleOverride: s.setPageUpscaleOverride,
       splitPageIntoTwo: s.splitPageIntoTwo,
       updatePage: s.updatePage,
       setPageStatus: s.setPageStatus,
@@ -546,13 +550,7 @@ export default function App() {
                 { originalUrl: durableUrl },
                 { recordHistory: false }
               );
-              if (page.originalUrl?.startsWith('blob:')) {
-                try {
-                  URL.revokeObjectURL(page.originalUrl);
-                } catch {
-                  // ignore
-                }
-              }
+              safeRevokeBlobUrl(page.originalUrl);
             }
           } catch {
             // Keep blob: URL fallback if upload fails
@@ -898,6 +896,13 @@ export default function App() {
     [activePageId, runStagesForPages]
   );
 
+  const handleUpscaleProject = useCallback(() => {
+    const state = useEditorStore.getState();
+    const targetIds = (state.pages || []).map((p) => p.id);
+    if (!targetIds.length) return;
+    runStagesForPages(targetIds, ['upscale']);
+  }, [runStagesForPages]);
+
   // Quick per-layer Re-OCR (/api/stage/ocr) & Re-Translate (/api/stage/translate) actions for TextSidebar
   const handleRunLayerAction = useCallback(
     async (blockId, stage) => {
@@ -954,6 +959,7 @@ export default function App() {
           const x2 = Math.min(imgW, Math.ceil(Number(bbox[2]) || 0));
           const y2 = Math.min(imgH, Math.ceil(Number(bbox[3]) || 0));
           if (x2 > x1 && y2 > y1) {
+            let maskPngBase64 = null;
             const maskCanvas = document.createElement('canvas');
             let maskPngBase64 = '';
             try {
@@ -984,7 +990,12 @@ export default function App() {
                 const imgEl = await new Promise((resolve) => {
                   const im = new Image();
                   im.onload = () => resolve(im);
-                  im.onerror = () => resolve(null);
+                  im.onerror = () => {
+                    im.onload = null;
+                    im.onerror = null;
+                    im.src = '';
+                    resolve(null);
+                  };
                   im.src = imageRef;
                 });
                 if (imgEl) {
@@ -1219,6 +1230,10 @@ export default function App() {
         });
         if (picked.available && picked.cancelled) return;
 
+        const targetVolumeMb = Math.min(
+          100000,
+          Math.max(0, Number(pipelineConfig?.upscaleTargetVolumeMb || 0) || 0)
+        );
         const needsCustomPipeline = Boolean(creditFile) || Boolean(String(watermarkText || '').trim());
         let result = null;
         if (!needsCustomPipeline && canvasRef.current?.exportArchive) {
@@ -1366,7 +1381,7 @@ export default function App() {
           type: 'success',
           message: `Exported ${result.pageCount} page${
             result.pageCount === 1 ? '' : 's'
-          } at 1:1 native resolution to ${saveRes.filename || result.filename}.`,
+          } at 1:1 native resolution to ${saveRes.filename || result.filename}.${mvbSuffix}`,
         });
       } catch (err) {
         setStatusBanner({
@@ -1377,7 +1392,7 @@ export default function App() {
         isExportingRef.current = false;
       }
     },
-    [pages, apiBaseUrl, importBaseName, applyWatermarkToBlob]
+    [pages, apiBaseUrl, importBaseName, applyWatermarkToBlob, pipelineConfig?.upscaleTargetVolumeMb]
   );
 
   const handleExportMultiPage = useCallback(
@@ -2544,6 +2559,7 @@ export default function App() {
                       right: 0,
                       transform: `translate3d(0, ${filmstripStartIdx * FILMSTRIP_ITEM_HEIGHT}px, 0)`,
                       willChange: 'transform',
+                      contain: 'layout paint style',
                     }}
                     className="space-y-1.5"
                   >
@@ -2639,6 +2655,18 @@ export default function App() {
                                   {p.locked && <Lock className="h-2.5 w-2.5 text-studio-accent" title="Locked (skipped in batch)" />}
                                   {p.bookmarked && <Bookmark className="h-2.5 w-2.5 text-amber-400 fill-amber-400" title="Bookmarked" />}
                                   {p.excludeExport && <EyeOff className="h-2.5 w-2.5 text-red-400" title="Excluded from export" />}
+                                  {p.upscaleOverride && p.upscaleOverride !== 'auto' && (
+                                    <span
+                                      title={`Upscale Override: ${p.upscaleOverride}`}
+                                      className="rounded px-1 py-0 text-[9px] font-mono font-semibold bg-studio-accent/20 text-studio-accent border border-studio-accent/40 leading-tight"
+                                    >
+                                      {p.upscaleOverride === 'force_bw'
+                                        ? 'B&W'
+                                        : p.upscaleOverride === 'force_color'
+                                        ? 'COL'
+                                        : 'SKIP'}
+                                    </span>
+                                  )}
                                   {qc?.hasIssue && (
                                   <span
                                     title={
@@ -2983,7 +3011,7 @@ export default function App() {
       )}
 
       {/* Lazy-Loaded Multi-Manga Editable & Overnight Batch Series Queue Modal */}
-      {isBatchQueueOpen && (
+      {(isBatchQueueOpen || isBatchQueueMinimized) && (
         <ModalErrorBoundary
           title="Batch Series Queue Error"
           onClose={() => {
@@ -2996,6 +3024,9 @@ export default function App() {
               isOpen={isBatchQueueOpen}
               batchMode={batchQueueMode}
               isMinimized={isBatchQueueMinimized}
+              mode={batchQueueMode}
+              upscalePreset={pipelineConfig.upscalePreset || 'commercial'}
+              upscaleTargetHeight={pipelineConfig.upscaleTargetHeight || 2700}
               onMinimize={() => setIsBatchQueueMinimized(true)}
               onRestore={() => setIsBatchQueueMinimized(false)}
               onClose={() => {
@@ -3352,6 +3383,34 @@ export default function App() {
               <Columns2 className="w-3.5 h-3.5" />
               <span>Split Double-Page Spread</span>
             </button>
+            <div className="my-1 border-t border-studio-border" />
+            <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-studio-text-muted">
+              Upscale Mode
+            </div>
+            {[
+              { id: 'auto', label: 'Auto (Default)' },
+              { id: 'force_bw', label: 'Force Manga B&W' },
+              { id: 'force_color', label: 'Force Color' },
+              { id: 'skip', label: 'Skip Upscale' },
+            ].map((opt) => {
+              const active = (ctxPage.upscaleOverride || 'auto') === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    setPageUpscaleOverride(ctxPage.id, opt.id);
+                    setFilmstripMenu(null);
+                  }}
+                  className={`w-full px-3 py-1.5 text-left hover:bg-studio-hover flex items-center justify-between gap-2 cursor-pointer ${
+                    active ? 'text-studio-accent font-semibold' : ''
+                  }`}
+                >
+                  <span>{opt.label}</span>
+                  {active && <span className="text-[10px] font-mono">✓</span>}
+                </button>
+              );
+            })}
             <div className="my-1 border-t border-studio-border" />
             <button
               type="button"

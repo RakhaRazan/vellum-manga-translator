@@ -16,6 +16,10 @@ fonts/**/*.ttc
 fonts/**/*.woff2
 fonts/downloaded/
 fonts/*.woff
+fonts/**/*.ttf
+fonts/**/*.otf
+fonts/**/*.ttc
+fonts/**/*.woff2
 cache/
 projects_cache/
 series_profiles/

@@ -25,6 +25,7 @@
 #include <fstream>
 #include <iomanip>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <unordered_set>
 
@@ -1107,6 +1108,8 @@ std::vector<ExtractedArchivePage> extract_archive_pages_from_zip_handle(
     std::vector<ExtractedArchivePage> extracted;
     extracted.reserve(candidates.size());
     uint64_t cumulative_bytes = 0;
+    g_last_import_resized_pages = 0;
+    g_last_import_skipped_pages = 0;
 
     for (size_t idx = 0; idx < candidates.size(); ++idx) {
         const auto& cand = candidates[idx];

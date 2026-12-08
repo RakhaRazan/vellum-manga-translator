@@ -55,7 +55,7 @@ Vellum/
 │       │   └── DownloadModal.jsx     # SSE model download progress UI
 │       └── store/
 │           └── useEditorStore.js     # Centralized Zustand store
-├── models/                           # Local offline weights (.onnx)
+├── models/                           # Local offline weights (per-model subfolders)
 ├── samples/                          # Sample comic pages (sample_ja.jpg, sample_ko.jpg, sample_zh.jpg)
 ├── packaging/
 │   ├── build_cpp_release.bat         # Automated one-click MSVC C++17 + Vite release packager

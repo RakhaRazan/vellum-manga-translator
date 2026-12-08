@@ -2112,7 +2112,7 @@ InpaintResult LamaInpainter::inpaint_rgb(
         /*allow_fallback=*/true);
     if (wants_aot && !resolved_aot.has_value() && !resolved.has_value()) {
         throw std::runtime_error(
-            "Requested AOT Inpainting ONNX weights ('aot-inpainting.onnx') not found in " +
+            "Requested AOT Inpainting ONNX weights ('aot-inpainting/aot-inpainting.onnx') not found in " +
             util::path_to_utf8(model_manager_.models_dir()) + ".");
     }
     if (!wants_aot && !resolved.has_value() && !resolved_aot.has_value()) {

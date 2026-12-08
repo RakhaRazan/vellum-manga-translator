@@ -26,6 +26,7 @@ const SHORTCUT_LABELS = [
 ];
 
 export default function ShortcutsModal({ isOpen, onClose, shortcuts = DEFAULT_SHORTCUTS }) {
+  const backdropMouseDownRef = useRef(false);
   useEffect(() => {
     if (!isOpen) return undefined;
     const onKeyDown = (e) => {

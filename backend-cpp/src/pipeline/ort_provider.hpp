@@ -89,6 +89,14 @@ SystemRamStats query_system_ram_stats() noexcept;
 // Enable shared ORT environment allocators on SessionOptions (safe try/catch).
 void enable_shared_env_allocators(Ort::SessionOptions& opts) noexcept;
 
+// Recommended CPU intra-op thread count pinned to physical cores:
+// `max(1, hw_threads / 2)` when `hw_threads >= 8`, else `max(1, hw_threads - 1)`.
+int recommended_cpu_intra_op_threads() noexcept;
+
+// Apply consistent GraphOptimizationLevel::ORT_ENABLE_ALL, EnableMemPattern(),
+// EnableCpuMemArena(), and physical-core CPU threading (inter_op = 1).
+void configure_session_options(Ort::SessionOptions& opts, bool is_gpu_session = false) noexcept;
+
 // Build Ort::RunOptions with non-destructive arena shrinkage (`cpu:0` or `cpu:0;gpu:0`).
 Ort::RunOptions make_shrink_run_options(bool shrink_cpu, bool shrink_gpu) noexcept;
 

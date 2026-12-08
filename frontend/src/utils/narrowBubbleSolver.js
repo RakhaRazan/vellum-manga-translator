@@ -1144,7 +1144,7 @@ export function solveNarrowBubbleLayout({
   const boxH = box ? Math.max(1, Number(box.height) || refBounds.height) : Math.max(1, refBounds.height);
 
   // Normalize room_polygon into box-local coordinates [0..boxW, 0..boxH] ONCE.
-  // Fall back to a clean inscribed ellipse if missing, < 3 points, or < 25% overlap.
+  // Fall back to a clean inscribed ellipse if missing, < 3 points, < 25% overlap, or collapsed area (< 22%).
   let poly = null;
   let isPolygonRoom = false;
   if (rawPoly && rawPoly.length >= 3) {
@@ -1153,8 +1153,16 @@ export function solveNarrowBubbleLayout({
     const interW = Math.max(0, Math.min(cBounds.maxX, boxW) - Math.max(cBounds.minX, 0));
     const interH = Math.max(0, Math.min(cBounds.maxY, boxH) - Math.max(cBounds.minY, 0));
     const interArea = interW * interH;
-    const minArea = Math.max(1, Math.min(cBounds.width * cBounds.height, boxW * boxH));
-    if (interArea / minArea >= 0.25) {
+    const boxArea = Math.max(1, boxW * boxH);
+    const minArea = Math.max(1, Math.min(cBounds.width * cBounds.height, boxArea));
+    let signed2 = 0;
+    for (let i = 0; i < localCandidate.length; i += 1) {
+      const [x1, y1] = localCandidate[i];
+      const [x2, y2] = localCandidate[(i + 1) % localCandidate.length];
+      signed2 += x1 * y2 - x2 * y1;
+    }
+    const polyArea = Math.abs(signed2) * 0.5;
+    if (interArea / minArea >= 0.25 && polyArea / boxArea >= 0.22) {
       poly = localCandidate;
       isPolygonRoom = true;
     }

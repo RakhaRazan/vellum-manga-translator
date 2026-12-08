@@ -1,6 +1,7 @@
 // Vellum - Native Modern C++17 Backend & WebView2 Desktop Host
 
 #include <httplib.h>
+#include <stb_image.h>
 #include <windows.h>
 #include <dwmapi.h>
 #include <psapi.h>
@@ -299,6 +300,181 @@ int WINAPI WinMain(
     using namespace mangaflow;
 
     const std::string cmd_line = lpCmdLine ? std::string(lpCmdLine) : std::string();
+
+    if (cmd_line.find("--self-test-perf") != std::string::npos) {
+        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+            FILE* fp_out = nullptr;
+            FILE* fp_err = nullptr;
+            freopen_s(&fp_out, "CONOUT$", "w", stdout);
+            freopen_s(&fp_err, "CONOUT$", "w", stderr);
+        }
+        const fs::path exe_dir_st = get_executable_dir();
+        register_cuda_dll_paths(exe_dir_st);
+        pipeline::ModelManager mm(std::nullopt, pipeline::ModelManager::find_workspace_models_dir(exe_dir_st));
+
+        // 1. AsyncPngWriter test (3 atomic PNGs + stbi_info)
+        bool async_ok = true;
+        {
+            AppContext test_ctx;
+            test_ctx.start_async_png_writer();
+            const fs::path tmp_dir = get_image_cache_dir() / L"selftest_perf_tmp";
+            std::error_code ec;
+            fs::create_directories(tmp_dir, ec);
+            constexpr int tw = 64, th = 64;
+            std::vector<std::string> ids = {"perf_t1", "perf_t2", "perf_t3"};
+            for (size_t i = 0; i < ids.size(); ++i) {
+                std::vector<uint8_t> rgb(static_cast<size_t>(tw) * static_cast<size_t>(th) * 3ULL,
+                                         static_cast<uint8_t>(40 + i * 60));
+                test_ctx.enqueue_async_png(
+                    ids[i], tmp_dir / util::utf8_to_wide(ids[i] + ".png"), std::move(rgb), tw, th);
+            }
+            for (const auto& id : ids) {
+                test_ctx.wait_for_pending_image(id);
+                const fs::path p = tmp_dir / util::utf8_to_wide(id + ".png");
+                int w = 0, h = 0, c = 0;
+                const auto bytes = util::read_file_bytes(p);
+                if (!bytes.has_value() || bytes->empty() ||
+                    !stbi_info_from_memory(bytes->data(), static_cast<int>(bytes->size()), &w, &h, &c) ||
+                    w != tw || h != th) {
+                    async_ok = false;
+                }
+            }
+            test_ctx.stop_async_png_writer();
+            fs::remove_all(tmp_dir, ec);
+        }
+
+        // 2. Tier-3 tile batch equivalence
+        bool batch_ok = true;
+        pipeline::LamaInpainter inp(mm);
+        if (auto lama = mm.resolve_lama_model("auto", true); lama.has_value()) {
+            constexpr size_t kPlane = static_cast<size_t>(pipeline::LamaInpainter::kTileSize) *
+                                      static_cast<size_t>(pipeline::LamaInpainter::kTileSize);
+            std::vector<uint8_t> tile_rgb(3ULL * kPlane, 240);
+            std::vector<uint8_t> tile_mask(kPlane, 0);
+            for (int y = 200; y < 300; ++y) {
+                for (int x = 200; x < 300; ++x) {
+                    tile_mask[static_cast<size_t>(y) * 512ULL + static_cast<size_t>(x)] = 255;
+                }
+            }
+            const auto b1 = inp.run_tiles_512_batch({tile_rgb.data()}, {tile_mask.data()}, *lama, /*force_cpu=*/false);
+            const auto b2 = inp.run_tiles_512_batch(
+                {tile_rgb.data(), tile_rgb.data()}, {tile_mask.data(), tile_mask.data()}, *lama, /*force_cpu=*/false);
+            if (b1.size() != 1 || b2.size() != 2 || b1[0].size() != b2[0].size()) {
+                batch_ok = false;
+            } else {
+                int max_diff = 0;
+                for (size_t i = 0; i < b1[0].size(); ++i) {
+                    const int d = std::abs(static_cast<int>(b1[0][i]) - static_cast<int>(b2[0][i]));
+                    if (d > max_diff) max_diff = d;
+                }
+                if (max_diff > 4) batch_ok = false;
+            }
+        }
+
+        // 3. Warm Detect -> OCR -> Inpaint on samples/sample_ja.jpg
+        bool pipeline_ok = false;
+        double dark_pct = 100.0;
+        size_t ja_blocks = 0;
+        fs::path sample_path;
+        for (const fs::path& cand : {
+                 fs::current_path() / L"samples" / L"sample_ja.jpg",
+                 exe_dir_st / L"samples" / L"sample_ja.jpg",
+                 exe_dir_st.parent_path() / L"samples" / L"sample_ja.jpg",
+                 exe_dir_st.parent_path().parent_path() / L"samples" / L"sample_ja.jpg"}) {
+            std::error_code ec;
+            if (fs::is_regular_file(cand, ec) && !ec) {
+                sample_path = cand;
+                break;
+            }
+        }
+
+        if (!sample_path.empty()) {
+            const auto img_bytes = util::read_file_bytes(sample_path);
+            int w = 0, h = 0, c = 0;
+            std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> rgb(
+                img_bytes.has_value()
+                    ? stbi_load_from_memory(img_bytes->data(), static_cast<int>(img_bytes->size()), &w, &h, &c, 3)
+                    : nullptr,
+                &stbi_image_free);
+            if (rgb && w > 0 && h > 0) {
+                pipeline::TextDetector det(mm);
+                pipeline::DetectionOptions dopts;
+                dopts.source_language = "ja";
+                dopts.auto_unload = false;
+                const auto det_res = det.detect_rgb(rgb.get(), w, h, dopts);
+
+                std::vector<pipeline::OcrBubbleInput> ocr_in;
+                std::vector<vellum::detector::BubbleDetection> v2_dets;
+                std::vector<std::array<int, 4>> bboxes;
+                for (size_t i = 0; i < det_res.bubbles.size(); ++i) {
+                    const auto& b = det_res.bubbles[i];
+                    pipeline::OcrBubbleInput oi;
+                    oi.id = "b" + std::to_string(i);
+                    oi.order = static_cast<int>(i + 1);
+                    oi.bbox = b.bbox;
+                    oi.text_direction = b.text_direction;
+                    ocr_in.push_back(std::move(oi));
+
+                    vellum::detector::BubbleDetection bd;
+                    bd.id = static_cast<int>(i);
+                    bd.class_id = vellum::detector::ClassId::SpeechBubble;
+                    bd.bbox = {static_cast<float>(b.bbox[0]), static_cast<float>(b.bbox[1]),
+                               static_cast<float>(b.bbox[2]), static_cast<float>(b.bbox[3])};
+                    bd.safe_bbox = {static_cast<float>(b.safe_bbox[0]), static_cast<float>(b.safe_bbox[1]),
+                                    static_cast<float>(b.safe_bbox[2]), static_cast<float>(b.safe_bbox[3])};
+                    v2_dets.push_back(std::move(bd));
+                    bboxes.push_back(b.bbox);
+                }
+
+                pipeline::OcrEngine ocr(mm);
+                pipeline::OcrOptions oopts;
+                oopts.source_lang = "ja";
+                oopts.ocr_model = "auto";
+                oopts.auto_unload = false;
+                const auto ocr_res = ocr.recognize_rgb(rgb.get(), w, h, ocr_in, oopts);
+                for (const auto& blk : ocr_res.blocks) {
+                    const std::string t = util::trim_ascii(blk.source_text);
+                    // Check for non-ASCII UTF-8 bytes (Japanese kana/kanji)
+                    bool has_jp = false;
+                    for (unsigned char ch : t) {
+                        if (ch >= 0x80) { has_jp = true; break; }
+                    }
+                    if (has_jp) ++ja_blocks;
+                }
+
+                const auto stroke_mask = vellum::detector::buildTextStrokeInpaintMask(rgb.get(), w, h, v2_dets);
+                pipeline::InpaintOptions iopts;
+                iopts.enable_3tier_inpaint = true;
+                iopts.refine_mask = false;
+                iopts.auto_unload = false;
+                iopts.bboxes = bboxes;
+                const auto inp_res = inp.inpaint_rgb(rgb.get(), w, h, stroke_mask, iopts);
+
+                int dark_rem = 0, masked_tot = 0;
+                for (size_t i = 0; i < stroke_mask.size(); ++i) {
+                    if (stroke_mask[i] > 0) {
+                        const int lum = (299 * inp_res.rgb[i * 3 + 0] +
+                                         587 * inp_res.rgb[i * 3 + 1] +
+                                         114 * inp_res.rgb[i * 3 + 2]) / 1000;
+                        if (lum < 100) ++dark_rem;
+                        ++masked_tot;
+                    }
+                }
+                dark_pct = 100.0 * static_cast<double>(dark_rem) / static_cast<double>(std::max(1, masked_tot));
+                pipeline_ok = (ja_blocks > 0) && (dark_pct < 5.0);
+            }
+        }
+
+        const bool all_ok = async_ok && batch_ok && pipeline_ok;
+        std::printf("[SELF-TEST-PERF] %s | async_png=%s batch_equiv=%s ja_blocks=%zu dark_rem=%.2f%%\n",
+                    all_ok ? "PASS" : "FAIL",
+                    async_ok ? "OK" : "FAIL",
+                    batch_ok ? "OK" : "FAIL",
+                    ja_blocks,
+                    dark_pct);
+        std::fflush(stdout);
+        return all_ok ? 0 : 1;
+    }
 
     if (cmd_line.find("--self-test-inpaint") != std::string::npos) {
         if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_UNKNOWN &&
@@ -1151,6 +1327,7 @@ int WINAPI WinMain(
         }
         ctx.main_hwnd.store(nullptr);
         SetThreadExecutionState(ES_CONTINUOUS);
+        ctx.cancel_and_join_upscale_jobs();
         ctx.stop_unload_watchdog();
     };
 
@@ -1167,6 +1344,7 @@ int WINAPI WinMain(
         if (server_thread.joinable()) {
             server_thread.join();
         }
+        ctx.cancel_and_join_upscale_jobs();
         ctx.stop_unload_watchdog();
         return server_failed.load() ? 1 : 0;
     }

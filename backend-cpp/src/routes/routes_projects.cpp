@@ -701,7 +701,7 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
     // Archive Import & Multi-Page Export (`/api/import/archive`, `/api/export/cbz`, `/api/export/pdf`)
     // -------------------------------------------------------------------------
 
-    server.Post("/api/import/archive", [](const httplib::Request& req, httplib::Response& res) {
+    server.Post("/api/import/archive", [&ctx](const httplib::Request& req, httplib::Response& res) {
         if (!req.is_multipart_form_data()) {
             send_json(res, {{"detail", "Expected multipart/form-data with field 'archive' or 'file'."}}, 400);
             return;
@@ -757,6 +757,10 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
                 }
             } tmp_guard{tmp_archive};
 
+            const json cur_settings = ctx.settings_manager.load();
+            const bool high_res = cur_settings.value("enable_upscale", false) ||
+                                  cur_settings.value("high_res_export", false);
+            set_archive_import_high_res_ceiling(high_res);
             const auto extracted = extract_archive_pages_from_file(tmp_archive, cache_dir);
             const auto [resized_pages, skipped_pages] = get_last_archive_import_stats();
 
@@ -787,7 +791,7 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
         }
     });
 
-    server.Post("/api/import/archive-path", [](const httplib::Request& req, httplib::Response& res) {
+    server.Post("/api/import/archive-path", [&ctx](const httplib::Request& req, httplib::Response& res) {
         const json body = json::parse(req.body, nullptr, false);
         if (body.is_discarded() || !body.is_object()) {
             send_json(res, {{"detail", "Invalid JSON object for /api/import/archive-path."}}, 400);
@@ -807,6 +811,10 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
 
         try {
             const fs::path cache_dir = get_image_cache_dir();
+            const json cur_settings = ctx.settings_manager.load();
+            const bool high_res = cur_settings.value("enable_upscale", false) ||
+                                  cur_settings.value("high_res_export", false);
+            set_archive_import_high_res_ceiling(high_res);
             const auto extracted = extract_archive_pages_from_file(archive_path, cache_dir);
             const auto [resized_pages, skipped_pages] = get_last_archive_import_stats();
             json pages_json = json::array();

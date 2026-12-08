@@ -25,6 +25,13 @@ import useEditorStore from '../store/useEditorStore.js';
 import { inspectUpscaleSource } from '../utils/pipelineApi.js';
 import { UPSCALE_PRESETS } from './settings/UpscaleTab.jsx';
 
+const PRESET_LABELS = {
+  compact: 'Compact (~1200x1800)',
+  commercial: 'Commercial (~1800x2700)',
+  collector: 'Collector (~2560x3840)',
+  archival: 'Archival (~2800x4200)',
+};
+
 const STATUS_BADGES = {
   queued: 'border-studio-border bg-studio-surface text-studio-text-muted',
   importing: 'border-studio-accent/40 bg-studio-accent/10 text-studio-accent',
@@ -44,6 +51,9 @@ export default function BatchQueueModal({
   isOpen,
   batchMode = 'tl',
   isMinimized = false,
+  mode = 'tl',
+  upscalePreset = 'commercial',
+  upscaleTargetHeight = 2700,
   onMinimize,
   onRestore,
   onClose,
@@ -75,6 +85,7 @@ export default function BatchQueueModal({
   onBatchExportSelected,
   onClearAndPurgeCaches,
 }) {
+  const backdropMouseDownRef = useRef(false);
   const [profiles, setProfiles] = useState([]);
   const [busyAdd, setBusyAdd] = useState(false);
   const backdropMouseDownRef = useRef(false);
@@ -149,9 +160,79 @@ export default function BatchQueueModal({
   const isUpscaleOnly = batchMode === 'upscale';
   const isTlUpscale = batchMode === 'tl_upscale';
 
+  const isUpscaleOnly = mode === 'upscale';
+  const isTlPlusUpscale = mode === 'tl_upscale';
+  const presetBadgeLabel = PRESET_LABELS[upscalePreset] || `Custom (~${upscaleTargetHeight}px)`;
   const base = String(apiBaseUrl || '').replace(/\/+$/, '');
 
+  const upscaleSummary = useMemo(() => {
+    if (!isUpscaleOnly) return null;
+    const completed = (queueItems || []).filter(
+      (it) => it && (it.status === 'done' || it.status === 'exported' || it.status === 'completed')
+    );
+    if (completed.length === 0) return null;
+    let processed = 0;
+    let skipped = 0;
+    let bw = 0;
+    let color = 0;
+    let totalBytes = 0;
+    let totalMs = 0;
+    let sampleItem = null;
+    for (const it of completed) {
+      const r = it.upscaleReport || it.upscaleStats || it;
+      processed += Number(r.processed_pages ?? r.processedPages ?? it.totalPages ?? 0) || 0;
+      skipped += Number(r.skipped_pages ?? r.skippedPages ?? 0) || 0;
+      bw += Number(r.bw_pages ?? r.bwPages ?? 0) || 0;
+      color += Number(r.color_pages ?? r.colorPages ?? 0) || 0;
+      totalBytes += Number(r.output_size_bytes ?? r.outputSizeBytes ?? 0) || 0;
+      totalMs += Number(r.elapsed_ms ?? r.elapsedMs ?? 0) || 0;
+      if (!sampleItem && (it.sourcePath || it.path) && (it.outputPath || r.output_path)) {
+        sampleItem = {
+          sourcePath: it.sourcePath || it.path,
+          outputPath: it.outputPath || r.output_path,
+        };
+      }
+    }
+    return {
+      completedCount: completed.length,
+      processed,
+      skipped,
+      bw,
+      color,
+      outputMb: totalBytes > 0 ? (totalBytes / (1024 * 1024)).toFixed(1) : null,
+      avgMs: processed > 0 && totalMs > 0 ? Math.round(totalMs / processed) : null,
+      sampleItem,
+    };
+  }, [isUpscaleOnly, queueItems]);
+
+  const handleGenerateComparisonSheet = useCallback(async () => {
+    if (!upscaleSummary?.sampleItem || sheetBusy) return;
+    setSheetBusy(true);
+    setSheetFeedback(null);
+    try {
+      const resp = await fetch(`${base}/api/upscale/comparison-sheet`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source_path: upscaleSummary.sampleItem.sourcePath,
+          output_path: upscaleSummary.sampleItem.outputPath,
+          reveal: true,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data?.detail || `HTTP ${resp.status}`);
+      }
+      setSheetFeedback({ type: 'ok', text: `Saved 2x2 sheet: ${data.sheet_path || 'done'}` });
+    } catch (err) {
+      setSheetFeedback({ type: 'err', text: err?.message || 'Failed to generate comparison sheet' });
+    } finally {
+      setSheetBusy(false);
+    }
+  }, [base, upscaleSummary, sheetBusy]);
+
   const fetchProfiles = useCallback(async () => {
+    if (isUpscaleOnly) return;
     try {
       const resp = await fetch(`${base}/api/series-profiles`, {
         headers: { Accept: 'application/json' },
@@ -164,16 +245,11 @@ export default function BatchQueueModal({
     } catch {
       // ignore
     }
-  }, [base]);
-
-  useEffect(() => {
-    if (isOpen) {
-      fetchProfiles();
-    }
-  }, [isOpen, fetchProfiles]);
+  }, [base, isUpscaleOnly]);
 
   const matchProfileForTitle = useCallback(
     async (title) => {
+      if (isUpscaleOnly) return '';
       try {
         const resp = await fetch(`${base}/api/series-profiles/match`, {
           method: 'POST',
@@ -187,7 +263,39 @@ export default function BatchQueueModal({
         return '';
       }
     },
-    [base]
+    [base, isUpscaleOnly]
+  );
+
+  const inspectSourceForUpscale = useCallback(
+    async (path, kind) => {
+      try {
+        const resp = await fetch(`${base}/api/upscale/inspect-source`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            path,
+            kind,
+            target_height: Number(upscaleTargetHeight || 2700),
+          }),
+        });
+        if (!resp.ok) return null;
+        const data = await resp.json();
+        const srcW = data?.source_width || data?.width || 0;
+        const srcH = data?.source_height || data?.height || 0;
+        const tgtW = data?.target_width || 0;
+        const tgtH = data?.target_height || Number(upscaleTargetHeight || 2700);
+        const autoSkip = Boolean(data?.auto_skip || data?.skip);
+        return {
+          sourceRes: srcW > 0 && srcH > 0 ? `${srcW}x${srcH}` : null,
+          targetRes: tgtW > 0 && tgtH > 0 ? `${tgtW}x${tgtH}` : null,
+          autoSkip,
+          pageCount: data?.page_count ?? null,
+        };
+      } catch {
+        return null;
+      }
+    },
+    [base, upscaleTargetHeight]
   );
 
   const enqueueEntries = useCallback(
@@ -217,13 +325,14 @@ export default function BatchQueueModal({
         newOnes.push({
           id: uid,
           projectId: `qproj_${uid}`,
-          kind: raw.kind === 'folder' ? 'folder' : 'archive',
+          kind,
           name: title,
           stem: stripArchiveExt(title),
           path: raw.path,
           pageCount: inspectInfo?.page_count ?? raw.page_count ?? null,
           inspectInfo,
           profileSlug: matchedSlug,
+          inspectPreview,
           status: 'queued',
           progressText: 'Queued',
           exportStatus: null,
@@ -237,6 +346,12 @@ export default function BatchQueueModal({
     },
     [queueItems, matchProfileForTitle, setQueueItems, isUpscaleOnly, base, upscalePreset, upscaleSmartSkip]
   );
+
+  useEffect(() => {
+    if (isOpen && !isUpscaleOnly) {
+      fetchProfiles();
+    }
+  }, [isOpen, isUpscaleOnly, fetchProfiles]);
 
   const pickPaths = async (mode, title) => {
     const resp = await fetch(`${base}/api/system/pick-paths`, {
@@ -776,7 +891,7 @@ export default function BatchQueueModal({
           </div>
 
           <div className="flex flex-wrap items-center gap-4 text-[11px] text-studio-text-secondary">
-            {runMode === 'auto_export' && (
+            {(isUpscaleOnly || runMode === 'auto_export') && (
               <>
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
                   <input
@@ -788,28 +903,32 @@ export default function BatchQueueModal({
                   />
                   Skip if output already exists (Resume Queue)
                 </label>
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={purgeCacheBetween}
-                    onChange={(e) => setPurgeCacheBetween(e.target.checked)}
-                    disabled={isQueueRunning}
-                    className="accent-[var(--color-accent)]"
-                  />
-                  Purge temp image cache between titles
-                </label>
+                {!isUpscaleOnly && (
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={purgeCacheBetween}
+                      onChange={(e) => setPurgeCacheBetween(e.target.checked)}
+                      disabled={isQueueRunning}
+                      className="accent-[var(--color-accent)]"
+                    />
+                    Purge temp image cache between titles
+                  </label>
+                )}
               </>
             )}
-            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={shareSeriesContinuity}
-                onChange={(e) => setShareSeriesContinuity(e.target.checked)}
-                disabled={isQueueRunning}
-                className="accent-[var(--color-accent)]"
-              />
-              Share series continuity across volumes of same profile
-            </label>
+            {!isUpscaleOnly && (
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={shareSeriesContinuity}
+                  onChange={(e) => setShareSeriesContinuity(e.target.checked)}
+                  disabled={isQueueRunning}
+                  className="accent-[var(--color-accent)]"
+                />
+                Share series continuity across volumes of same profile
+              </label>
+            )}
           </div>
         </div>
 
@@ -1020,6 +1139,39 @@ export default function BatchQueueModal({
           )}
         </div>
 
+        {/* Feature H: Remaster Summary Banner + 2x2 Comparison Sheet */}
+        {isUpscaleOnly && upscaleSummary && !isQueueRunning && (
+          <div className="mx-4 mb-2 rounded-studio border border-studio-accent/40 bg-studio-accent/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-studio-text">
+              <span className="font-sans font-semibold text-studio-accent">Remaster Summary:</span>
+              <span>Processed: {upscaleSummary.processed}</span>
+              <span>Skipped: {upscaleSummary.skipped}</span>
+              <span>B&amp;W: {upscaleSummary.bw} / Color: {upscaleSummary.color}</span>
+              {upscaleSummary.outputMb && <span>Output: {upscaleSummary.outputMb} MB</span>}
+              {upscaleSummary.avgMs !== null && <span>Avg: {upscaleSummary.avgMs} ms/p</span>}
+            </div>
+            <div className="flex items-center gap-2">
+              {sheetFeedback && (
+                <span
+                  className={`text-[10px] font-mono ${
+                    sheetFeedback.type === 'err' ? 'text-studio-danger' : 'text-studio-success'
+                  }`}
+                >
+                  {sheetFeedback.text}
+                </span>
+              )}
+              <button
+                type="button"
+                disabled={sheetBusy || !upscaleSummary.sampleItem}
+                onClick={handleGenerateComparisonSheet}
+                className="studio-btn h-7 px-2.5 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+              >
+                <span>{sheetBusy ? 'Generating…' : 'Generate 2x2 Comparison Sheet'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Footer Actions */}
         <div className="px-4 py-2.5 border-t border-studio-border bg-studio-panel flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2">
@@ -1081,18 +1233,20 @@ export default function BatchQueueModal({
                 >
                   Close
                 </button>
-                <button
-                  type="button"
-                  disabled={stats.selectedExportable === 0}
-                  onClick={handleClickBatchExport}
-                  className="studio-btn h-7 px-3 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
-                  title="Pick one destination folder and export all selected Ready/Exported manga"
-                >
-                  <Download className="h-3.5 w-3.5 text-studio-accent" />
-                  <span>
-                    Batch Export Selected ({stats.selectedExportable})…
-                  </span>
-                </button>
+                {!isUpscaleOnly && (
+                  <button
+                    type="button"
+                    disabled={stats.selectedExportable === 0}
+                    onClick={handleClickBatchExport}
+                    className="studio-btn h-7 px-3 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                    title="Pick one destination folder and export all selected Ready/Exported manga"
+                  >
+                    <Download className="h-3.5 w-3.5 text-studio-accent" />
+                    <span>
+                      Batch Export Selected ({stats.selectedExportable})…
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={!canStartQueue}
@@ -1100,8 +1254,8 @@ export default function BatchQueueModal({
                   title={
                     stats.selectedCount === 0
                       ? 'Check at least 1 manga row above to process'
-                      : runMode === 'auto_export' && !outputDir.trim()
-                        ? 'Will prompt for Output Folder, then process & export selected manga'
+                      : (isUpscaleOnly || runMode === 'auto_export') && !outputDir.trim()
+                        ? 'Will prompt for Output Folder, then start batch'
                         : 'Process selected manga'
                   }
                   className="studio-btn-accent h-7 px-3 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
@@ -1110,9 +1264,15 @@ export default function BatchQueueModal({
                   <span>
                     {stats.selectedCount === 0
                       ? 'Select at least 1 manga'
-                      : runMode === 'review'
-                        ? `Process & Keep Editable Selected (${stats.selectedCount})`
-                        : `Process & Auto-Export Selected (${stats.selectedCount})`}
+                      : isUpscaleOnly
+                        ? `Upscale Selected (${stats.selectedCount})`
+                        : isTlPlusUpscale
+                          ? runMode === 'review'
+                            ? `TL + Upscale (Keep Editable) (${stats.selectedCount})`
+                            : `TL + Upscale & Export (${stats.selectedCount})`
+                          : runMode === 'review'
+                            ? `Process & Keep Editable Selected (${stats.selectedCount})`
+                            : `Process & Auto-Export Selected (${stats.selectedCount})`}
                   </span>
                 </button>
               </>

@@ -698,7 +698,7 @@ DetectionResult TextDetector::detect_rgb(
         throw std::runtime_error(
             "Requested text detector ONNX weights ('" + requested_model + "') were not found in " +
             util::path_to_utf8(model_manager_.models_dir()) +
-            ". Place the standalone .onnx model in ./models or call GET /api/models/download first.");
+            ". Place the .onnx model in ./models/<model-folder>/ or call GET /api/models/download first.");
     }
 
     ScopeUnload unload_guard{this, normalized_opts.auto_unload};

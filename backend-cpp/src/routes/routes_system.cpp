@@ -1127,6 +1127,12 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
             {"projects_cache", proj_s},
             {"models", models_s},
             {"release", release_s},
+            {"dirs", {
+                {"cache", cache_s},
+                {"projects_cache", proj_s},
+                {"models", models_s},
+                {"release", release_s},
+            }},
             {"cache_bytes", cache_bytes},
             {"projects_cache_bytes", projects_cache_bytes},
             {"models_bytes", models_bytes},

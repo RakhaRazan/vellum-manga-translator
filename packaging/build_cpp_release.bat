@@ -274,6 +274,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "Compress-Archive -Path @
 if errorlevel 1 exit /b 1
 if not exist "%ZIP_PATH%" exit /b 1
 
+set "MF_RELEASE_DIR=%RELEASE_DIR%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+    "$zips = Get-ChildItem -LiteralPath $env:MF_RELEASE_DIR -Filter '*.zip' | Sort-Object Name;" ^
+    "$lines = foreach ($z in $zips) { $h = (Get-FileHash -LiteralPath $z.FullName -Algorithm SHA256).Hash.ToLowerInvariant(); ('{0}  {1}' -f $h, $z.Name) };" ^
+    "Set-Content -LiteralPath (Join-Path $env:MF_RELEASE_DIR 'SHA256SUMS.txt') -Value $lines -Encoding ascii;"
+if errorlevel 1 exit /b 1
+
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
     "$zip = Get-Item -LiteralPath $env:MF_ZIP_PATH;" ^
     "$stageBytes = (Get-ChildItem -LiteralPath $env:MF_STAGE_DIR -Recurse -File | Measure-Object -Property Length -Sum).Sum;" ^

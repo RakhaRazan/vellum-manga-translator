@@ -1601,7 +1601,19 @@ const MemoTextNode = React.memo(
               ? block.room_polygon
               : null;
             ctx.beginPath();
+            let usePolyClip = false;
             if (poly) {
+              let signed2 = 0;
+              for (let i = 0; i < poly.length; i += 1) {
+                const [x1, y1] = poly[i];
+                const [x2, y2] = poly[(i + 1) % poly.length];
+                signed2 += Number(x1) * Number(y2) - Number(x2) * Number(y1);
+              }
+              const polyArea = Math.abs(signed2) * 0.5;
+              const boxArea = Math.max(1, geom.width * geom.height);
+              usePolyClip = polyArea >= 0.20 * boxArea;
+            }
+            if (usePolyClip) {
               let cx = 0;
               let cy = 0;
               for (let i = 0; i < poly.length; i += 1) {
@@ -2276,6 +2288,10 @@ const MangaCanvas = forwardRef(function MangaCanvas(
       ? preUpscaleImageEl
       : rawOriginalImageEl;
 
+  // Feature D: Before/After Upscale Split-Curtain (only when page has preUpscaleUrl and no cleanedImageUrl)
+  const isUpscaleSplitCompare =
+    isSplitCompare && Boolean(preUpscaleImageEl) && !inpaintedImageEl && Boolean(rawOriginalImageEl);
+
   const showOriginalLayer =
     Boolean(splitLeftImageEl) &&
     (isHoldComparing || isSplitCompare || Boolean(viewLayers.original));
@@ -2334,6 +2350,15 @@ const MangaCanvas = forwardRef(function MangaCanvas(
     rubylithCanvasRef.current = c;
     return c;
   }, [page?.id, imageWidth, imageHeight]);
+
+  useEffect(() => {
+    return () => {
+      if (rubylithCanvasEl) {
+        rubylithCanvasEl.width = 0;
+        rubylithCanvasEl.height = 0;
+      }
+    };
+  }, [rubylithCanvasEl]);
 
   const inlineEditStateRef = useRef(inlineEditState);
   inlineEditStateRef.current = inlineEditState;
@@ -3579,13 +3604,15 @@ const MangaCanvas = forwardRef(function MangaCanvas(
         const roiH = y2 - y1;
         if (activePg && roiW > 0 && roiH > 0 && rawOriginalImageEl && exportBaseImage) {
           const outCanvas = document.createElement('canvas');
-          outCanvas.width = imgW;
-          outCanvas.height = imgH;
-          const outCtx = outCanvas.getContext('2d');
           const patchCanvas = document.createElement('canvas');
-          patchCanvas.width = roiW;
-          patchCanvas.height = roiH;
-          const patchCtx = patchCanvas.getContext('2d');
+          let keepOutCanvasUntilBlob = false;
+          try {
+            outCanvas.width = imgW;
+            outCanvas.height = imgH;
+            const outCtx = outCanvas.getContext('2d');
+            patchCanvas.width = roiW;
+            patchCanvas.height = roiH;
+            const patchCtx = patchCanvas.getContext('2d');
 
           if (outCtx && patchCtx) {
             outCtx.drawImage(exportBaseImage, 0, 0, imgW, imgH);
@@ -3610,9 +3637,9 @@ const MangaCanvas = forwardRef(function MangaCanvas(
             patchCanvas.width = 0;
             patchCanvas.height = 0;
 
-            const ctx = canvasEl.getContext('2d');
-            ctx?.clearRect(0, 0, canvasEl.width, canvasEl.height);
-            uiLayerRef.current?.batchDraw();
+              const ctx = canvasEl.getContext('2d');
+              ctx?.clearRect(0, 0, canvasEl.width, canvasEl.height);
+              uiLayerRef.current?.batchDraw();
 
             outCanvas.toBlob(async (blob) => {
               const nextUrl = blob ? URL.createObjectURL(blob) : outCanvas.toDataURL('image/png');
@@ -3661,12 +3688,17 @@ const MangaCanvas = forwardRef(function MangaCanvas(
         // If imageRef is a local blob: URL, encode the current base image as PNG data URI
         if (imageRef && /^blob:/i.test(imageRef) && exportBaseImage) {
           const tmp = document.createElement('canvas');
-          tmp.width = imgW;
-          tmp.height = imgH;
-          const tctx = tmp.getContext('2d');
-          if (tctx) {
-            tctx.drawImage(exportBaseImage, 0, 0, imgW, imgH);
-            imageRef = tmp.toDataURL('image/png');
+          try {
+            tmp.width = imgW;
+            tmp.height = imgH;
+            const tctx = tmp.getContext('2d');
+            if (tctx) {
+              tctx.drawImage(exportBaseImage, 0, 0, imgW, imgH);
+              imageRef = tmp.toDataURL('image/png');
+            }
+          } finally {
+            tmp.width = 0;
+            tmp.height = 0;
           }
           tmp.width = 0;
           tmp.height = 0;
@@ -4175,12 +4207,12 @@ const MangaCanvas = forwardRef(function MangaCanvas(
               />
             )}
 
-            {/* LaMa Inpainted Layer (loaded from /api/cache/images/...; clipped right of curtain in Split-Curtain mode) */}
-            {inpaintedImageEl && showInpaintedLayer && (
+            {/* LaMa Inpainted Layer (or Upscaled image on right in Upscale Split-Curtain mode) */}
+            {(isUpscaleSplitCompare ? rawOriginalImageEl : inpaintedImageEl) && showInpaintedLayer && (
               <KonvaGroup ref={inpaintClipGroupRef} listening={false}>
                 <KonvaImage
                   name="inpainted-comic-image"
-                  image={inpaintedImageEl}
+                  image={isUpscaleSplitCompare ? rawOriginalImageEl : inpaintedImageEl}
                   x={0}
                   y={0}
                   width={imageWidth}

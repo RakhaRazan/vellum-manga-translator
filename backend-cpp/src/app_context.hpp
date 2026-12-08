@@ -87,8 +87,11 @@ struct ExportSessionState {
     std::optional<std::string> export_name;
     ExportImageFormat image_format = ExportImageFormat::Original;
     int jpeg_quality = 95;
+    bool auto_grayscale = true;
     fs::path session_dir;
     std::map<int, DiskExportPageEntry> pages;
+    std::shared_ptr<VolumeBudgetController> mvb_controller;
+    std::shared_ptr<std::mutex> mvb_mutex;
 };
 
 struct CompletedExportState {
@@ -98,6 +101,27 @@ struct CompletedExportState {
     std::string mime_type;
     uint64_t file_size = 0;
     size_t page_count = 0;
+};
+
+struct UpscaleArchiveJob {
+    std::string id;
+    std::string status = "queued";  // "queued" | "running" | "paused" | "completed" | "cancelled" | "failed"
+    std::string source_path;
+    std::string output_path;
+    std::string output_format = "cbz";
+    size_t total_pages = 0;
+    size_t processed_pages = 0;
+    size_t skipped_pages = 0;
+    size_t bw_pages = 0;
+    size_t color_pages = 0;
+    double elapsed_ms = 0.0;
+    MvbStats mvb_stats;
+    std::string error;
+    bool pause_requested = false;
+    bool cancel_requested = false;
+    std::mutex state_mutex;
+    std::condition_variable pause_cv;
+    std::thread worker;
 };
 
 struct AppContext {
@@ -237,18 +261,43 @@ struct AppContext {
         pipeline::ModelManager::trim_process_heap();
     }
 
+    void cancel_and_join_upscale_jobs() {
+        std::vector<std::shared_ptr<UpscaleArchiveJob>> jobs;
+        {
+            std::lock_guard<std::mutex> lock(upscale_jobs_mutex);
+            for (auto& kv : upscale_jobs) {
+                jobs.push_back(kv.second);
+            }
+        }
+        for (auto& job : jobs) {
+            {
+                std::lock_guard<std::mutex> lk(job->state_mutex);
+                job->cancel_requested = true;
+                job->pause_requested = false;
+            }
+            job->pause_cv.notify_all();
+        }
+        for (auto& job : jobs) {
+            if (job->worker.joinable()) {
+                job->worker.join();
+            }
+        }
+    }
+
     void unload_all_sessions() {
         std::lock_guard<std::mutex> lock(inference_mutex);
         unload_all_sessions_unlocked();
     }
 
     void cancel_pending_unload() {
+        touch_pipeline_activity();
         std::lock_guard<std::mutex> lock(unload_timer_mutex);
         ++unload_generation;
         idle_unload_pending = false;
     }
 
     void schedule_deferred_unload(int delay_seconds) {
+        touch_pipeline_activity();
         {
             std::lock_guard<std::mutex> lock(unload_timer_mutex);
             ++unload_generation;
@@ -260,6 +309,7 @@ struct AppContext {
     }
 
     void start_unload_watchdog() {
+        touch_pipeline_activity();
         unload_watchdog_thread = std::thread([this]() {
             std::unique_lock<std::mutex> lock(unload_timer_mutex);
             while (!watchdog_stop) {

@@ -204,4 +204,78 @@ void build_pdf_to_file(
 std::vector<uint8_t> build_zip_from_named_buffers(
     const std::vector<std::pair<std::string, std::vector<uint8_t>>>& entries);
 
+// -----------------------------------------------------------------------------
+// Stage 5: Global MVB v2 (Format-Preserving Streaming Volume Rate Controller)
+// -----------------------------------------------------------------------------
+struct MvbStats {
+    int target_mb = 0;
+    double final_mb = 0.0;
+    size_t full_quality_pages = 0;
+    size_t tuned_pages = 0;
+    size_t resized_pages = 0;
+
+    nlohmann::json to_json() const {
+        return {
+            {"target_mb", target_mb},
+            {"final_mb", final_mb},
+            {"full_quality_pages", full_quality_pages},
+            {"tuned_pages", tuned_pages},
+            {"resized_pages", resized_pages},
+        };
+    }
+};
+
+class VolumeBudgetController {
+public:
+    VolumeBudgetController(int target_volume_mb, size_t total_pages, bool has_rendered_text);
+
+    bool active() const noexcept { return target_mb_ > 0; }
+    int target_mb() const noexcept { return target_mb_; }
+    uint64_t target_total_bytes() const noexcept { return target_total_bytes_; }
+    uint64_t bytes_written() const noexcept { return bytes_written_so_far_; }
+
+    // Compute per-page byte ceiling using running surplus pool:
+    // page_budget = clamp(remaining_budget / remaining_pages, base_budget * 0.50, base_budget * 2.00)
+    uint64_t compute_page_budget() const noexcept;
+
+    // Encode raw RGB pixels under MVB v2 format-preserving ladder.
+    // Returns encoded bytes (reusing internal encode buffer) and updates out_width/out_height.
+    std::vector<uint8_t> encode_rgb_page(
+        const uint8_t* rgb,
+        int width,
+        int height,
+        bool is_png,
+        int requested_quality,
+        bool use_gray,
+        int* out_width = nullptr,
+        int* out_height = nullptr);
+
+    // Rate-control an already-encoded page (used by `/api/export/session/{id}/page`).
+    // Preserves PNG when PNG is selected/detected, otherwise uses JPEG ladder.
+    std::vector<uint8_t> rate_control_encoded_page(
+        const uint8_t* raw_bytes,
+        size_t raw_size,
+        ExportImageFormat requested_format,
+        bool is_pdf,
+        int requested_quality,
+        bool auto_grayscale = true);
+
+    MvbStats stats(std::optional<uint64_t> override_final_bytes = std::nullopt) const noexcept;
+
+private:
+    int target_mb_ = 0;
+    uint64_t target_total_bytes_ = 0;
+    size_t total_pages_ = 1;
+    size_t page_index_ = 0;
+    uint64_t bytes_written_so_far_ = 0;
+    bool has_rendered_text_ = false;
+
+    size_t full_quality_pages_ = 0;
+    size_t tuned_pages_ = 0;
+    size_t resized_pages_ = 0;
+
+    // Reusable pre-reserved encode buffer per session (zero repeated heap churn)
+    std::vector<uint8_t> scratch_encode_buf_;
+};
+
 }  // namespace mangaflow

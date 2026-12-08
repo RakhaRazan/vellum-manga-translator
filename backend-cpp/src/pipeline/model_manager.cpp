@@ -29,6 +29,14 @@ constexpr const char* kCtdFile = "comic-text-detector/comictextdetector.pt.onnx"
 constexpr const char* kLamaMangaFile = "lama-manga/lama_manga.onnx";
 constexpr const char* kLamaFallbackFile = "lama-fp32/lama_fp32.onnx";
 
+constexpr const char* kYoloFp16SubdirFile = "vellum-det-yolo11m-seg-1024-fp16/vellum-det-yolo11m-seg-1024-fp16.onnx";
+constexpr const char* kYoloFp16File = "vellum-det-yolo11m-seg-1024-fp16.onnx";
+constexpr const char* kYoloInt8SubdirFile = "vellum-det-yolo11m-seg-1024-int8/vellum-det-yolo11m-seg-1024-int8.onnx";
+constexpr const char* kYoloInt8File = "vellum-det-yolo11m-seg-1024-int8.onnx";
+
+constexpr const char* kAotSubdirFile = "aot-inpainting/aot-inpainting.onnx";
+constexpr const char* kAotFile = "aot-inpainting.onnx";
+
 constexpr const char* kMangaOcrEncoderFile = "manga-ocr/encoder_model.onnx";
 constexpr const char* kMangaOcrDecoderFile = "manga-ocr/decoder_model.onnx";
 constexpr const char* kMangaOcrVocabFile = "manga-ocr/vocab.txt";
@@ -786,7 +794,9 @@ json ModelManager::get_pipeline_models_json(const json& active_settings) const {
         json path_val = nullptr;
         json files = json::array();
 
-        if (auto found = find_valid_file(kCtdFile, kMinCtdBytes)) {
+        auto found = find_valid_file(kCtdSubdirFile, kMinCtdBytes);
+        if (!found) found = find_valid_file(kCtdFile, kMinCtdBytes);
+        if (found) {
             installed = true;
             source = "local";
             is_valid_regular_file(*found, 1ULL, &bytes);
@@ -811,8 +821,8 @@ json ModelManager::get_pipeline_models_json(const json& active_settings) const {
     }
 
     // 1c & 1d. Vellum Detector Engine v2 (YOLO11m-Seg FP16 / INT8)
-    for (const auto& [id, name, desc, filename] : {
-             std::tuple<const char*, const char*, const char*, const char*>{
+    for (const auto& [id, name, desc, subdir_file, flat_file] : {
+             std::tuple<const char*, const char*, const char*, const char*, const char*>{
                  "vellum-det-yolo11m-seg-1024-fp16",
                  "YOLO11m-Seg · High-Speed GPU",
                  "9-class 1024px layout, bubble, panel & SFX segmentation (GPU FP16)",
@@ -828,7 +838,9 @@ json ModelManager::get_pipeline_models_json(const json& active_settings) const {
         json path_val = nullptr;
         json files = json::array();
 
-        if (auto found = find_valid_file(filename, 1024ULL * 1024ULL)) {
+        auto found = find_valid_file(subdir_file, 1024ULL * 1024ULL);
+        if (!found) found = find_valid_file(flat_file, 1024ULL * 1024ULL);
+        if (found) {
             installed = true;
             source = "local";
             is_valid_regular_file(*found, 1ULL, &bytes);
@@ -1022,7 +1034,7 @@ json ModelManager::get_pipeline_models_json(const json& active_settings) const {
 
     ocr_models.push_back({
         {"id", "manga-ocr"},
-        {"name", "Manga OCR (CPU • Japanese)"},
+        {"name", "Manga OCR (Japanese)"},
         {"description", "ViT + BERT autoregressive Japanese manga OCR (vertical tategaki & furigana)"},
         {"installed", manga_ocr_installed},
         {"source", manga_ocr_source},
@@ -1037,7 +1049,7 @@ json ModelManager::get_pipeline_models_json(const json& active_settings) const {
 
     ocr_models.push_back({
         {"id", "baberu-ocr"},
-        {"name", "Baberu OCR (CPU • JA/ZH/EN Fast)"},
+        {"name", "Baberu OCR (JA/ZH/EN Fast)"},
         {"description", "Compact DINOv2 + INT8 KV-cache autoregressive OCR for Japanese, Chinese & English"},
         {"installed", baberu_installed},
         {"source", baberu_source},
@@ -1052,7 +1064,7 @@ json ModelManager::get_pipeline_models_json(const json& active_settings) const {
 
     ocr_models.push_back({
         {"id", "hayai-ocr"},
-        {"name", "Hayai OCR (GPU/CPU • JA/ZH/KO/EN)"},
+        {"name", "Hayai OCR (JA/ZH/KO/EN)"},
         {"description", "High-throughput 150M SigLIP2 + 2D-mRoPE causal transformer OCR across JA, ZH, KO, EN"},
         {"installed", hayai_installed},
         {"source", hayai_source},
@@ -1067,7 +1079,7 @@ json ModelManager::get_pipeline_models_json(const json& active_settings) const {
 
     ocr_models.push_back({
         {"id", "rapidocr-ppocrv4"},
-        {"name", "RapidOCR PP-OCRv4 (CPU • KO/ZH)"},
+        {"name", "RapidOCR PP-OCRv4 (KO/ZH)"},
         {"description", "Fast CJK/Latin PP-OCRv4 ONNX recognition (Korean, Chinese & horizontal Japanese)"},
         {"installed", rapidocr_installed},
         {"source", rapidocr_source},
@@ -1094,7 +1106,9 @@ json ModelManager::get_pipeline_models_json(const json& active_settings) const {
         json path_val = nullptr;
         json files = json::array();
 
-        if (auto found = find_valid_file(kLamaMangaFile, kMinLamaBytes)) {
+        auto found = find_valid_file(kLamaMangaSubdirFile, kMinLamaBytes);
+        if (!found) found = find_valid_file(kLamaMangaFile, kMinLamaBytes);
+        if (found) {
             installed = true;
             ready = true;
             source = "local";
@@ -1233,7 +1247,9 @@ json ModelManager::get_pipeline_models_json(const json& active_settings) const {
         json path_val = nullptr;
         json files = json::array();
 
-        if (auto found = find_valid_file(kLamaFallbackFile, kMinLamaBytes)) {
+        auto found = find_valid_file(kLamaFallbackSubdirFile, kMinLamaBytes);
+        if (!found) found = find_valid_file(kLamaFallbackFile, kMinLamaBytes);
+        if (found) {
             installed = true;
             source = "local";
             is_valid_regular_file(*found, 1ULL, &bytes);
@@ -1327,6 +1343,27 @@ std::optional<fs::path> ModelManager::find_valid_file(
     return std::nullopt;
 }
 
+std::optional<fs::path> ModelManager::resolve_yolo_model(
+    bool prefer_int8,
+    std::string* source_out) const {
+    const std::array<std::pair<const char*, const char*>, 2> order = prefer_int8
+        ? std::array<std::pair<const char*, const char*>, 2>{
+              std::pair{kYoloInt8SubdirFile, kYoloInt8File},
+              std::pair{kYoloFp16SubdirFile, kYoloFp16File}}
+        : std::array<std::pair<const char*, const char*>, 2>{
+              std::pair{kYoloFp16SubdirFile, kYoloFp16File},
+              std::pair{kYoloInt8SubdirFile, kYoloInt8File}};
+    for (const auto& [subdir_rel, flat_rel] : order) {
+        if (auto found = find_valid_file(subdir_rel, 1024ULL * 1024ULL, source_out)) {
+            return found;
+        }
+        if (auto found = find_valid_file(flat_rel, 1024ULL * 1024ULL, source_out)) {
+            return found;
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<ResolvedDetectorModel> ModelManager::resolve_detector_model(
     const std::string& preferred_backend,
     bool allow_fallback) const {
@@ -1348,7 +1385,11 @@ std::optional<ResolvedDetectorModel> ModelManager::resolve_detector_model(
 
     if (wants_ctd) {
         std::string src;
-        if (auto found = find_valid_file(kCtdFile, kMinCtdBytes, &src)) {
+        auto found = find_valid_file(kCtdSubdirFile, kMinCtdBytes, &src);
+        if (!found) {
+            found = find_valid_file(kCtdFile, kMinCtdBytes, &src);
+        }
+        if (found) {
             ResolvedDetectorModel res;
             res.backend = DetectorBackend::ComicTextDetector;
             res.model_path = *found;
@@ -1378,7 +1419,9 @@ std::optional<ResolvedLamaModel> ModelManager::resolve_lama_model(
 
     auto try_manga = [&]() -> std::optional<ResolvedLamaModel> {
         std::string src;
-        if (auto found = find_valid_file(kLamaMangaFile, kMinLamaBytes, &src)) {
+        auto found = find_valid_file(kLamaMangaSubdirFile, kMinLamaBytes, &src);
+        if (!found) found = find_valid_file(kLamaMangaFile, kMinLamaBytes, &src);
+        if (found) {
             return ResolvedLamaModel{
                 *found,
                 (src == "persistent_models_dir") ? "local_models_dir" : src,
@@ -1389,7 +1432,9 @@ std::optional<ResolvedLamaModel> ModelManager::resolve_lama_model(
 
     auto try_fp32 = [&]() -> std::optional<ResolvedLamaModel> {
         std::string src;
-        if (auto found = find_valid_file(kLamaFallbackFile, kMinLamaBytes, &src)) {
+        auto found = find_valid_file(kLamaFallbackSubdirFile, kMinLamaBytes, &src);
+        if (!found) found = find_valid_file(kLamaFallbackFile, kMinLamaBytes, &src);
+        if (found) {
             return ResolvedLamaModel{*found, src, false};
         }
         return std::nullopt;
@@ -1580,7 +1625,8 @@ json ModelManager::get_status_json() const {
              std::pair<const char*, const char*>{"vellum_det_yolo11m_int8", "vellum-det-yolo11m-seg-1024-int8/vellum-det-yolo11m-seg-1024-int8.onnx"}}) {
         std::uintmax_t sz = 0;
         std::string src;
-        auto found = find_valid_file(fname, 1024ULL * 1024ULL, &src);
+        auto found = find_valid_file(subdir_fname, 1024ULL * 1024ULL, &src);
+        if (!found) found = find_valid_file(flat_fname, 1024ULL * 1024ULL, &src);
         const bool ok = found.has_value();
         if (ok) {
             is_valid_regular_file(*found, 1ULL, &sz);
@@ -1588,9 +1634,9 @@ json ModelManager::get_status_json() const {
         models[key] = {
             {"installed", ok},
             {"downloaded_mb", round_2(static_cast<double>(sz) / (1024.0 * 1024.0))},
-            {"files", json::array({fname})},
-            {"missing_files", ok ? json::array() : json::array({fname})},
-            {"active_filename", ok ? json(fname) : json(nullptr)},
+            {"files", json::array({flat_fname})},
+            {"missing_files", ok ? json::array() : json::array({flat_fname})},
+            {"active_filename", ok ? json(flat_fname) : json(nullptr)},
             {"active_path", ok ? json(util::path_to_utf8(*found)) : json(nullptr)},
             {"source", ok ? json(src) : json(nullptr)},
         };
