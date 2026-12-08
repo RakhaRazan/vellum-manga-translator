@@ -2260,6 +2260,16 @@ json ModelManager::list_upscale_models_json() const {
             "https://huggingface.co/Thanawanit/Upscale/resolve/main/Silicon_2x.onnx",
         },
         {
+            "upscale-uniscale-balanced-4x",
+            "4x-UniScale-Balanced",
+            "both",
+            "",
+            {
+                "upscale/4x-uniscale-balanced/4x-UniScale-Balanced.onnx",
+                "upscale/4x-UniScale-Balanced.onnx",
+            },
+        },
+        {
             "upscale-color-2x",
             "Balanced 2x",
             "color",

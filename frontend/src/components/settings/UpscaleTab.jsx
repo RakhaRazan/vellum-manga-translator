@@ -16,6 +16,7 @@ import useEditorStore, {
   DEFAULT_UPSCALE_BW_MODEL,
   DEFAULT_UPSCALE_COLOR_MODEL,
   DEFAULT_UPSCALE_TILE_SIZE,
+  migrateUpscaleModelId,
 } from '../../store/useEditorStore.js';
 import { fetchUpscaleModels } from '../../utils/pipelineApi.js';
 

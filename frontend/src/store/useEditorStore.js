@@ -808,9 +808,35 @@ export function normalizeOptionalThreshold(value) {
   return null;
 }
 
-export const DEFAULT_UPSCALE_BW_MODEL = 'upscale-bw-mangajanai-2x';
-export const DEFAULT_UPSCALE_COLOR_MODEL = 'upscale-color-realesrgan-anime';
+export const DEFAULT_UPSCALE_BW_MODEL = 'upscale-color-realesrgan-anime';
+export const DEFAULT_UPSCALE_COLOR_MODEL = 'upscale-color-2x';
 export const DEFAULT_UPSCALE_TILE_SIZE = 256;
+
+const PRUNED_UPSCALE_IDS = new Set([
+  'upscale-bw-mangajanai-2x',
+  'upscale-bw-2x',
+  'upscale-bw-4x',
+]);
+
+export function migrateUpscaleModelId(rawId, slot = 'bw') {
+  const id = String(rawId || '').trim();
+  const low = id.toLowerCase();
+  const fallback = slot === 'bw' ? DEFAULT_UPSCALE_BW_MODEL : DEFAULT_UPSCALE_COLOR_MODEL;
+  if (!low) return fallback;
+  if (low === 'custom-4x-uniscale-balanced' || low === '4x-uniscale-balanced') {
+    return 'upscale-uniscale-balanced-4x';
+  }
+  if (
+    PRUNED_UPSCALE_IDS.has(low) ||
+    low.includes('mangajanai') ||
+    low.includes('ani4kv2') ||
+    low.includes('coloranime') ||
+    (slot === 'bw' && (low === 'upscale-color-2x' || low.includes('balanced-2x') || low.includes('balanced_2x')))
+  ) {
+    return fallback;
+  }
+  return id;
+}
 
 export const DEFAULT_PIPELINE_CONFIG = {
   apiBaseUrl: DEFAULT_API_BASE_URL,
