@@ -823,8 +823,14 @@ export function migrateUpscaleModelId(rawId, slot = 'bw') {
   const low = id.toLowerCase();
   const fallback = slot === 'bw' ? DEFAULT_UPSCALE_BW_MODEL : DEFAULT_UPSCALE_COLOR_MODEL;
   if (!low) return fallback;
-  if (low === 'custom-4x-uniscale-balanced' || low === '4x-uniscale-balanced') {
+  if (low.includes('4x-uniscale-balanced') || low.includes('4x_uniscale_balanced')) {
     return 'upscale-uniscale-balanced-4x';
+  }
+  if (low.includes('realesrgan_x4plus_anime_6b') || low.includes('realesrgan-x4plus-anime-6b')) {
+    return 'upscale-color-realesrgan-anime';
+  }
+  if (slot !== 'bw' && (low === 'custom:balanced_2x' || low === 'custom-balanced_2x')) {
+    return 'upscale-color-2x';
   }
   if (
     PRUNED_UPSCALE_IDS.has(low) ||

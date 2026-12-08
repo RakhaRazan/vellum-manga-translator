@@ -65,6 +65,8 @@ struct UpscaleResult {
     bool is_bw = true;
     bool skipped = false;
     double elapsed_ms = 0.0;
+    bool cold_start = false;
+    double warmup_ms = 0.0;
 };
 
 class ImageUpscaler {
@@ -177,7 +179,9 @@ private:
         const std::string& slot_name,
         const std::filesystem::path& model_path,
         const std::string& model_id,
-        bool force_cpu);
+        bool force_cpu,
+        bool& cold_start_out,
+        double& warmup_ms_out);
 
     std::vector<uint8_t> run_tiled_onnx_locked(
         LoadedSlot& slot,

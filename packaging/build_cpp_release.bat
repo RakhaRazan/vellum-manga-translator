@@ -223,11 +223,6 @@ if "%BUILD_DML%"=="1" (
     if errorlevel 1 exit /b 1
 )
 
-if exist "%ROOT_DIR%\fonts" (
-    mkdir "%STAGE_DIR%\fonts" >nul 2>&1
-    xcopy "%ROOT_DIR%\fonts\*" "%STAGE_DIR%\fonts\" /e /i /y /q >nul 2>&1
-)
-
 xcopy "%FRONTEND_DIST%\*" "%STAGE_DIR%\frontend\dist\" /e /i /y /q >nul
 if errorlevel 1 exit /b 1
 
@@ -251,9 +246,9 @@ set "MF_STAGE_DIR=%STAGE_DIR%"
 set "MF_ZIP_PATH=%ZIP_PATH%"
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
     "$stage = $env:MF_STAGE_DIR;" ^
-    "$badFiles = Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object { $_.Name -ieq 'settings.json' -or $_.Name -ieq 'KOHARU_CLEANROOM_SPEC.md' };" ^
+    "$badFiles = Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object { $_.Name -ieq 'settings.json' -or $_.Name -ieq 'KOHARU_CLEANROOM_SPEC.md' -or $_.Extension -ieq '.pdb' };" ^
     "if ($badFiles) { Write-Error ('ABORT: Prohibited file found in release stage: ' + $badFiles[0].FullName); exit 1 };" ^
-    "$badDirs = Get-ChildItem -LiteralPath $stage -Recurse -Directory | Where-Object { @('cache','projects_cache','series_profiles','models') -contains $_.Name.ToLowerInvariant() -or $_.Name -like '*.WebView2' };" ^
+    "$badDirs = Get-ChildItem -LiteralPath $stage -Recurse -Directory | Where-Object { @('cache','projects_cache','series_profiles','models','fonts') -contains $_.Name.ToLowerInvariant() -or $_.Name -like '*.WebView2' };" ^
     "if ($badDirs) { Write-Error ('ABORT: Prohibited directory found in release stage: ' + $badDirs[0].FullName); exit 1 };" ^
     "$pattern = '(?i)(C:\\Users\\[^\\]+|C:/Users/[^/]+|C:\\FILE|C:/FILE|\bsk-(?:or-|ant-|proj-|[A-Za-z0-9]{12,})|AIza[0-9A-Za-z_-]{10,}|ghp_[A-Za-z0-9]{20,}|hauhaucs|Faithful & Uncensored|:1235\b)';" ^
     "$scanExts = @('.json','.js','.jsx','.css','.html','.txt','.md','.bat','.ps1','.cfg','.ini','.yaml','.yml');" ^

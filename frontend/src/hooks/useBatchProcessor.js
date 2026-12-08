@@ -739,6 +739,11 @@ export function useBatchProcessor({
           if (!srcUrl) {
             throw new Error('No image available to upscale on this page.');
           }
+          if (!window.__vellumUpscaleWarmed && typeof setPipelineProgress === 'function') {
+            setPipelineProgress((prev) =>
+              prev ? { ...prev, upscaleModelLabel: 'Warming up GPU shaders (one-time)...' } : prev
+            );
+          }
           const resp = await fetch(`${apiBaseUrl}/api/stage/upscale`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -766,6 +771,7 @@ export function useBatchProcessor({
             throw new Error(errJ?.detail || `Upscale HTTP ${resp.status}`);
           }
           const data = await resp.json();
+          window.__vellumUpscaleWarmed = true;
           if (activeSignal?.aborted || isCancelled()) {
             throw new DOMException('Aborted', 'AbortError');
           }
@@ -2812,6 +2818,13 @@ export function useBatchProcessor({
                 updateQueueRow(item.id, { status: 'queued', progressText: 'Stopped' });
                 break;
               }
+              // Unload upscaler after finishing this title so next title's TL gets full VRAM headroom
+              await fetch(`${apiBaseUrl}/api/system/unload-stage`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ stage: 'upscale' }),
+              }).catch(() => {});
+              window.__vellumUpscaleWarmed = false;
             }
 
             // Pin cleaned/mask outputs & save isolated per-project autosave so this title stays editable
