@@ -52,7 +52,6 @@ export default function BatchQueueModal({
   batchMode = 'tl',
   isMinimized = false,
   mode = 'tl',
-  upscalePreset = 'commercial',
   upscaleTargetHeight = 2700,
   onMinimize,
   onRestore,
@@ -88,64 +87,10 @@ export default function BatchQueueModal({
   const backdropMouseDownRef = useRef(false);
   const [profiles, setProfiles] = useState([]);
   const [busyAdd, setBusyAdd] = useState(false);
-  const backdropMouseDownRef = useRef(false);
   const [sheetBusyId, setSheetBusyId] = useState(null);
   const [sheetDoneId, setSheetDoneId] = useState(null);
-
-  const upscaleSummary = useMemo(() => {
-    if (!isUpscaleOnly) return null;
-    const completed = queueItems.filter((q) => q.status === 'done' && q.upscaleReport);
-    if (completed.length === 0) return null;
-    let totalPages = 0;
-    let skippedPages = 0;
-    let bwPages = 0;
-    let colorPages = 0;
-    let outputBytes = 0;
-    let elapsedMs = 0;
-    for (const q of completed) {
-      const r = q.upscaleReport;
-      totalPages += Number(r.totalPages || 0);
-      skippedPages += Number(r.skippedPages || 0);
-      bwPages += Number(r.bwPages || 0);
-      colorPages += Number(r.colorPages || 0);
-      outputBytes += Number(r.outputBytes || 0);
-      elapsedMs += Number(r.elapsedMs || 0);
-    }
-    const outputMb = (outputBytes / (1024 * 1024)).toFixed(1);
-    const avgMsPerPage = totalPages > 0 ? Math.round(elapsedMs / totalPages) : 0;
-    return {
-      volumes: completed.length,
-      totalPages,
-      skippedPages,
-      bwPages,
-      colorPages,
-      outputMb,
-      avgMsPerPage,
-    };
-  }, [isUpscaleOnly, queueItems]);
-
-  const handleGenerateComparisonSheet = async (item) => {
-    if (!item?.path || !item?.upscaleReport?.outputPath) return;
-    setSheetBusyId(item.id);
-    try {
-      const resp = await fetch(`${base}/api/upscale/comparison-sheet`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          input_path: item.path,
-          output_path: item.upscaleReport.outputPath,
-        }),
-      });
-      if (resp.ok) {
-        setSheetDoneId(item.id);
-        setTimeout(() => setSheetDoneId((cur) => (cur === item.id ? null : cur)), 3000);
-      }
-    } catch {
-      // ignore
-    } finally {
-      setSheetBusyId(null);
-    }
-  };
+  const [sheetBusy, setSheetBusy] = useState(false);
+  const [sheetFeedback, setSheetFeedback] = useState(null);
 
   const { upscalePreset, upscaleSmartSkip } = useEditorStore(
     useShallow((s) => ({
@@ -157,7 +102,6 @@ export default function BatchQueueModal({
     () => UPSCALE_PRESETS.find((p) => p.id === upscalePreset) || UPSCALE_PRESETS[1],
     [upscalePreset]
   );
-  const isUpscaleOnly = batchMode === 'upscale';
   const isTlUpscale = batchMode === 'tl_upscale';
 
   const isUpscaleOnly = mode === 'upscale';
@@ -322,6 +266,7 @@ export default function BatchQueueModal({
           }
         }
         const uid = `q_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`;
+        const kind = raw.kind === 'folder' ? 'folder' : 'archive';
         newOnes.push({
           id: uid,
           projectId: `qproj_${uid}`,
@@ -332,7 +277,7 @@ export default function BatchQueueModal({
           pageCount: inspectInfo?.page_count ?? raw.page_count ?? null,
           inspectInfo,
           profileSlug: matchedSlug,
-          inspectPreview,
+          inspectPreview: inspectInfo,
           status: 'queued',
           progressText: 'Queued',
           exportStatus: null,
@@ -501,14 +446,28 @@ export default function BatchQueueModal({
   const canStartQueue = !isQueueRunning && stats.selectedCount > 0;
 
   const handleClickStartQueue = async () => {
-    if (!canStartQueue) return;
+    if (isQueueRunning) return;
+    if (checkedItems.length === 0) {
+      setSheetFeedback({
+        type: 'err',
+        text: 'Select at least 1 manga row above before starting.',
+      });
+      return;
+    }
+    setSheetFeedback(null);
     const selectedIdList = checkedItems.map((q) => q.id);
     if ((runMode === 'auto_export' || isUpscaleOnly) && !outputDir.trim()) {
       const paths = await pickPaths(
         'folder',
         isUpscaleOnly ? 'Select Upscaled Output Folder' : 'Select Auto-Export Output Folder'
       );
-      if (!paths[0]) return; // user cancelled cleanly
+      if (!paths[0]) {
+        setSheetFeedback({
+          type: 'err',
+          text: 'Output folder is required to start.',
+        });
+        return;
+      }
       setOutputDir(paths[0]);
       onStartQueue?.(profiles, selectedIdList, paths[0], batchMode);
       return;
@@ -1249,7 +1208,7 @@ export default function BatchQueueModal({
                 )}
                 <button
                   type="button"
-                  disabled={!canStartQueue}
+                  disabled={isQueueRunning}
                   onClick={handleClickStartQueue}
                   title={
                     stats.selectedCount === 0

@@ -174,7 +174,6 @@ public:
         const std::string& preferred_id = "auto",
         const std::string& role_hint = "bw",
         bool allow_fallback = true) const;
-    nlohmann::json list_upscale_models_json(bool force_cpu = false) const;
 
     // Upscaler model discovery & resolution (`./models/upscale/*.onnx`)
     nlohmann::json list_upscale_models_json() const;

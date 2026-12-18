@@ -3641,6 +3641,7 @@ const MangaCanvas = forwardRef(function MangaCanvas(
               ctx?.clearRect(0, 0, canvasEl.width, canvasEl.height);
               uiLayerRef.current?.batchDraw();
 
+            keepOutCanvasUntilBlob = true;
             outCanvas.toBlob(async (blob) => {
               const nextUrl = blob ? URL.createObjectURL(blob) : outCanvas.toDataURL('image/png');
               outCanvas.width = 0;
@@ -3661,6 +3662,14 @@ const MangaCanvas = forwardRef(function MangaCanvas(
               );
             }, 'image/png');
             return;
+          }
+          } finally {
+            patchCanvas.width = 0;
+            patchCanvas.height = 0;
+            if (!keepOutCanvasUntilBlob) {
+              outCanvas.width = 0;
+              outCanvas.height = 0;
+            }
           }
         }
         const ctx = canvasEl.getContext('2d');

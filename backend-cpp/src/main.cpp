@@ -297,11 +297,17 @@ int WINAPI WinMain(
     HINSTANCE /*hPrevInst*/,
     LPSTR lpCmdLine,
     int /*nCmdShow*/) {
+    using namespace mangaflow;
+
     // Persistent 2 GB NVIDIA JIT disk cache (must be set before Ort::Env / CUDA DLLs load)
     _putenv_s("CUDA_CACHE_DISABLE", "0");
     _putenv_s("CUDA_CACHE_MAXSIZE", "2147483648");
-
-    using namespace mangaflow;
+    {
+        const fs::path cuda_jit_dir = get_image_cache_dir().parent_path() / L"cuda_jit";
+        std::error_code ec;
+        fs::create_directories(cuda_jit_dir, ec);
+        _wputenv_s(L"CUDA_CACHE_PATH", cuda_jit_dir.c_str());
+    }
 
     const std::string cmd_line = lpCmdLine ? std::string(lpCmdLine) : std::string();
 

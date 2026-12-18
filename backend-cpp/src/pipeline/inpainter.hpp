@@ -104,6 +104,15 @@ public:
         int width,
         int height);
 
+    // Run batched 512x512 LaMa tiles (also used by `--self-test-perf` batch equivalence check).
+    std::vector<std::vector<uint8_t>> run_tiles_512_batch(
+        const std::vector<const uint8_t*>& tile_rgbs,
+        const std::vector<const uint8_t*>& tile_masks,
+        const ResolvedLamaModel& resolved,
+        bool force_cpu) {
+        return run_tiles_512_batched(tile_rgbs, tile_masks, resolved, force_cpu);
+    }
+
     // Encode RGB buffer as `data:image/png;base64,...` (optional backward compatibility).
     static std::string rgb_to_data_uri(
         const std::vector<uint8_t>& rgb,

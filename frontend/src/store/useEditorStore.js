@@ -5,9 +5,6 @@ import {
 } from '../utils/canvasMathOps.js';
 
 export const MAX_HISTORY_STEPS = 30;
-export const DEFAULT_UPSCALE_BW_MODEL = 'upscale-bw-2x';
-export const DEFAULT_UPSCALE_COLOR_MODEL = 'upscale-color-2x';
-export const DEFAULT_UPSCALE_TILE_SIZE = 256;
 export const getHistoryCap = (pages) =>
   Array.isArray(pages) && pages.length > 200 ? 10 : MAX_HISTORY_STEPS;
 export const THEME_STORAGE_KEY = 'vellum.theme';
@@ -1452,7 +1449,7 @@ const PAGE_BLOB_URL_FIELDS = [
   'thumbUrl',
 ];
 
-function safeRevokeBlobUrl(url) {
+export function safeRevokeBlobUrl(url) {
   if (
     typeof url !== 'string' ||
     !url.startsWith('blob:') ||

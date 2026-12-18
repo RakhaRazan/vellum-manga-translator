@@ -63,6 +63,10 @@ private:
     ONNXTensorElementDataType input_elem_type_ = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
     int input_width_ = 1024;
     int input_height_ = 1024;
+
+    // Persistent letterbox / NCHW input scratch buffers reused across pages
+    std::vector<float> scratch_input_fp32_;
+    std::vector<Ort::Float16_t> scratch_input_fp16_;
 };
 
 }  // namespace vellum::detector

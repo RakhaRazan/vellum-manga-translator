@@ -39,8 +39,6 @@ export default function ShortcutsModal({ isOpen, onClose, shortcuts = DEFAULT_SH
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen, onClose]);
 
-  const backdropMouseDownRef = useRef(false);
-
   if (!isOpen) return null;
 
   const merged = { ...DEFAULT_SHORTCUTS, ...(shortcuts || {}) };

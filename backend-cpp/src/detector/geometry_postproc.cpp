@@ -1396,16 +1396,31 @@ std::vector<uint8_t> buildTextStrokeInpaintMask(
             }
         };
 
+        // Helper: true iff (gx, gy) lies strictly inside another dialogue detection's bbox (+2px margin)
+        // so internal split-box seams never seed dark glyph strokes as outer bubble walls.
+        auto is_inside_neighbor_dialogue = [&](int gx, int gy) noexcept -> bool {
+            for (const auto& other : detections) {
+                if (other.id == det.id || !is_dialogue_class(other.class_id) || !other.bbox.is_valid()) {
+                    continue;
+                }
+                if (gx > other.bbox.x1 + 2.0f && gx < other.bbox.x2 - 2.0f &&
+                    gy > other.bbox.y1 + 2.0f && gy < other.bbox.y2 - 2.0f) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
         // For BorderlessDialogue (floating text with NO bubble border), apply 0px inward wall erosion
         // so outer character strokes and white-text black outlines are never clipped.
         if (!is_dark_or_colored_box && !is_borderless) {
             for (int lx = 0; lx < rw; ++lx) {
-                seed_wall(lx, 0);
-                seed_wall(lx, rh - 1);
+                if (!is_inside_neighbor_dialogue(rx1 + lx, ry1)) seed_wall(lx, 0);
+                if (!is_inside_neighbor_dialogue(rx1 + lx, ry1 + rh - 1)) seed_wall(lx, rh - 1);
             }
             for (int ly = 0; ly < rh; ++ly) {
-                seed_wall(0, ly);
-                seed_wall(rw - 1, ly);
+                if (!is_inside_neighbor_dialogue(rx1, ry1 + ly)) seed_wall(0, ly);
+                if (!is_inside_neighbor_dialogue(rx1 + rw - 1, ry1 + ly)) seed_wall(rw - 1, ly);
             }
             if (has_valid_mask) {
                 for (int ly = 0; ly < rh; ++ly) {
@@ -1454,12 +1469,20 @@ std::vector<uint8_t> buildTextStrokeInpaintMask(
         // Also exclude the 1px ROI boundary itself from interior text erasure (container bubbles only)
         if (!is_borderless) {
             for (int lx = 0; lx < rw; ++lx) {
-                protected_wall[static_cast<size_t>(lx)] = 1;
-                protected_wall[static_cast<size_t>(rh - 1) * static_cast<size_t>(rw) + static_cast<size_t>(lx)] = 1;
+                if (!is_inside_neighbor_dialogue(rx1 + lx, ry1)) {
+                    protected_wall[static_cast<size_t>(lx)] = 1;
+                }
+                if (!is_inside_neighbor_dialogue(rx1 + lx, ry1 + rh - 1)) {
+                    protected_wall[static_cast<size_t>(rh - 1) * static_cast<size_t>(rw) + static_cast<size_t>(lx)] = 1;
+                }
             }
             for (int ly = 0; ly < rh; ++ly) {
-                protected_wall[static_cast<size_t>(ly) * static_cast<size_t>(rw)] = 1;
-                protected_wall[static_cast<size_t>(ly) * static_cast<size_t>(rw) + static_cast<size_t>(rw - 1)] = 1;
+                if (!is_inside_neighbor_dialogue(rx1, ry1 + ly)) {
+                    protected_wall[static_cast<size_t>(ly) * static_cast<size_t>(rw)] = 1;
+                }
+                if (!is_inside_neighbor_dialogue(rx1 + rw - 1, ry1 + ly)) {
+                    protected_wall[static_cast<size_t>(ly) * static_cast<size_t>(rw) + static_cast<size_t>(rw - 1)] = 1;
+                }
             }
         }
 

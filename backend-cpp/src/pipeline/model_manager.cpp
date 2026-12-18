@@ -794,7 +794,7 @@ json ModelManager::get_pipeline_models_json(const json& active_settings) const {
         json path_val = nullptr;
         json files = json::array();
 
-        auto found = find_valid_file(kCtdSubdirFile, kMinCtdBytes);
+        auto found = find_valid_file(std::string("detector/") + kCtdFile, kMinCtdBytes);
         if (!found) found = find_valid_file(kCtdFile, kMinCtdBytes);
         if (found) {
             installed = true;
@@ -826,12 +826,14 @@ json ModelManager::get_pipeline_models_json(const json& active_settings) const {
                  "vellum-det-yolo11m-seg-1024-fp16",
                  "YOLO11m-Seg · High-Speed GPU",
                  "9-class 1024px layout, bubble, panel & SFX segmentation (GPU FP16)",
-                 "vellum-det-yolo11m-seg-1024-fp16/vellum-det-yolo11m-seg-1024-fp16.onnx"},
-             std::tuple<const char*, const char*, const char*, const char*>{
+                 "vellum-det-yolo11m-seg-1024-fp16/vellum-det-yolo11m-seg-1024-fp16.onnx",
+                 "vellum-det-yolo11m-seg-1024-fp16.onnx"},
+             std::tuple<const char*, const char*, const char*, const char*, const char*>{
                  "vellum-det-yolo11m-seg-1024-int8",
                  "YOLO11m-Seg · Lightweight CPU",
                  "9-class 1024px layout, bubble, panel & SFX segmentation (CPU INT8)",
-                 "vellum-det-yolo11m-seg-1024-int8/vellum-det-yolo11m-seg-1024-int8.onnx"}}) {
+                 "vellum-det-yolo11m-seg-1024-int8/vellum-det-yolo11m-seg-1024-int8.onnx",
+                 "vellum-det-yolo11m-seg-1024-int8.onnx"}}) {
         bool installed = false;
         std::string source = "missing";
         std::uintmax_t bytes = 0;
@@ -1106,7 +1108,7 @@ json ModelManager::get_pipeline_models_json(const json& active_settings) const {
         json path_val = nullptr;
         json files = json::array();
 
-        auto found = find_valid_file(kLamaMangaSubdirFile, kMinLamaBytes);
+        auto found = find_valid_file(std::string("inpaint/") + kLamaMangaFile, kMinLamaBytes);
         if (!found) found = find_valid_file(kLamaMangaFile, kMinLamaBytes);
         if (found) {
             installed = true;
@@ -1247,7 +1249,7 @@ json ModelManager::get_pipeline_models_json(const json& active_settings) const {
         json path_val = nullptr;
         json files = json::array();
 
-        auto found = find_valid_file(kLamaFallbackSubdirFile, kMinLamaBytes);
+        auto found = find_valid_file(std::string("inpaint/") + kLamaFallbackFile, kMinLamaBytes);
         if (!found) found = find_valid_file(kLamaFallbackFile, kMinLamaBytes);
         if (found) {
             installed = true;
@@ -1385,7 +1387,7 @@ std::optional<ResolvedDetectorModel> ModelManager::resolve_detector_model(
 
     if (wants_ctd) {
         std::string src;
-        auto found = find_valid_file(kCtdSubdirFile, kMinCtdBytes, &src);
+        auto found = find_valid_file(std::string("detector/") + kCtdFile, kMinCtdBytes, &src);
         if (!found) {
             found = find_valid_file(kCtdFile, kMinCtdBytes, &src);
         }
@@ -1419,7 +1421,7 @@ std::optional<ResolvedLamaModel> ModelManager::resolve_lama_model(
 
     auto try_manga = [&]() -> std::optional<ResolvedLamaModel> {
         std::string src;
-        auto found = find_valid_file(kLamaMangaSubdirFile, kMinLamaBytes, &src);
+        auto found = find_valid_file(std::string("inpaint/") + kLamaMangaFile, kMinLamaBytes, &src);
         if (!found) found = find_valid_file(kLamaMangaFile, kMinLamaBytes, &src);
         if (found) {
             return ResolvedLamaModel{
@@ -1432,7 +1434,7 @@ std::optional<ResolvedLamaModel> ModelManager::resolve_lama_model(
 
     auto try_fp32 = [&]() -> std::optional<ResolvedLamaModel> {
         std::string src;
-        auto found = find_valid_file(kLamaFallbackSubdirFile, kMinLamaBytes, &src);
+        auto found = find_valid_file(std::string("inpaint/") + kLamaFallbackFile, kMinLamaBytes, &src);
         if (!found) found = find_valid_file(kLamaFallbackFile, kMinLamaBytes, &src);
         if (found) {
             return ResolvedLamaModel{*found, src, false};
@@ -1625,6 +1627,10 @@ json ModelManager::get_status_json() const {
              std::pair<const char*, const char*>{"vellum_det_yolo11m_int8", "vellum-det-yolo11m-seg-1024-int8/vellum-det-yolo11m-seg-1024-int8.onnx"}}) {
         std::uintmax_t sz = 0;
         std::string src;
+        const std::string subdir_fname(fname);
+        const size_t slash_pos = subdir_fname.find_last_of('/');
+        const std::string flat_fname =
+            (slash_pos != std::string::npos) ? subdir_fname.substr(slash_pos + 1) : subdir_fname;
         auto found = find_valid_file(subdir_fname, 1024ULL * 1024ULL, &src);
         if (!found) found = find_valid_file(flat_fname, 1024ULL * 1024ULL, &src);
         const bool ok = found.has_value();
@@ -2263,11 +2269,9 @@ json ModelManager::list_upscale_models_json() const {
             "upscale-uniscale-balanced-4x",
             "4x-UniScale-Balanced",
             "both",
+            "upscale/4x-uniscale-balanced/4x-UniScale-Balanced.onnx",
+            "4x-UniScale-Balanced.onnx",
             "",
-            {
-                "upscale/4x-uniscale-balanced/4x-UniScale-Balanced.onnx",
-                "upscale/4x-UniScale-Balanced.onnx",
-            },
         },
         {
             "upscale-color-2x",

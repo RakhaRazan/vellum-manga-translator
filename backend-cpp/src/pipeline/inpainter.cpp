@@ -1405,8 +1405,14 @@ std::vector<std::vector<uint8_t>> LamaInpainter::run_tiles_512_batched(
     const char* in_names[] = {"image", "mask"};
     const char* out_names[] = {"output"};
 
-    for (size_t start = 0; start < n; start += kMaxInpaintBatch) {
-        const size_t b_cnt = std::min(kMaxInpaintBatch, n - start);
+    const uint64_t free_vram_mb = query_free_vram_mb();
+    const size_t max_inpaint_batch =
+        (free_vram_mb > 0ULL && free_vram_mb < 2200ULL)
+            ? std::min<size_t>(2, kMaxInpaintBatch)
+            : std::min<size_t>(4, kMaxInpaintBatch);
+
+    for (size_t start = 0; start < n; start += max_inpaint_batch) {
+        const size_t b_cnt = std::min(max_inpaint_batch, n - start);
         if (b_cnt == 1 || !cached_supports_dynamic_batch_) {
             for (size_t k = 0; k < b_cnt; ++k) {
                 results[start + k] = run_tile_512(tile_rgbs[start + k], tile_masks[start + k], resolved, force_cpu);

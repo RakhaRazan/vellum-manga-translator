@@ -266,11 +266,37 @@ void enable_shared_env_allocators(Ort::SessionOptions& opts) noexcept {
 }
 
 int recommended_cpu_intra_op_threads() noexcept {
-    const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-    if (hw >= 8) {
-        return std::max(1, hw / 2);
-    }
-    return std::max(1, hw - 1);
+    static const int kThreads = []() noexcept -> int {
+        unsigned int physical_cores = 0;
+        DWORD len = 0;
+        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+        if (len > 0) {
+            std::vector<uint8_t> buf(len);
+            if (GetLogicalProcessorInformationEx(
+                    RelationProcessorCore,
+                    reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+                    &len)) {
+                size_t offset = 0;
+                while (offset < len) {
+                    const auto* info =
+                        reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + offset);
+                    if (info->Relationship == RelationProcessorCore) {
+                        ++physical_cores;
+                    }
+                    if (info->Size == 0) break;
+                    offset += info->Size;
+                }
+            }
+        }
+        if (physical_cores == 0) {
+            const unsigned int hw = std::max(1u, std::thread::hardware_concurrency());
+            physical_cores = (hw >= 8u) ? (hw / 2u) : hw;
+        }
+        // Reserve 1 physical core for Windows DWM & foreground browsers (3 threads on a 4-core CPU)
+        const unsigned int reserved = (physical_cores > 2u) ? (physical_cores - 1u) : physical_cores;
+        return static_cast<int>(std::max(1u, reserved));
+    }();
+    return kThreads;
 }
 
 void configure_session_options(Ort::SessionOptions& opts, bool is_gpu_session) noexcept {
@@ -279,12 +305,11 @@ void configure_session_options(Ort::SessionOptions& opts, bool is_gpu_session) n
         opts.EnableMemPattern();
         opts.EnableCpuMemArena();
         opts.SetInterOpNumThreads(1);
-        if (!is_gpu_session) {
-            opts.SetIntraOpNumThreads(recommended_cpu_intra_op_threads());
-        } else {
-            opts.SetIntraOpNumThreads(std::min(2, recommended_cpu_intra_op_threads()));
-        }
-        enable_shared_env_allocators(opts);
+        const int cpu_threads = recommended_cpu_intra_op_threads();
+        opts.SetIntraOpNumThreads(is_gpu_session ? std::min(2, cpu_threads) : cpu_threads);
+        // Disable CPU spin-waiting on all sessions to prevent multitasking stutter
+        opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
+        opts.AddConfigEntry("session.inter_op.allow_spinning", "0");
     } catch (...) {
     }
 }
@@ -401,26 +426,6 @@ std::string backend_slug_from_provider(const std::string& execution_provider) {
     return "cpu";
 }
 
-int recommended_cpu_intra_op_threads() noexcept {
-    const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-    if (hw_threads >= 8) {
-        return std::max(1, hw_threads / 2);
-    }
-    return std::max(1, hw_threads - 1);
-}
-
-void configure_session_options(Ort::SessionOptions& opts, bool is_gpu_session) noexcept {
-    try {
-        opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        opts.EnableMemPattern();
-        opts.EnableCpuMemArena();
-        const int cpu_threads = recommended_cpu_intra_op_threads();
-        opts.SetIntraOpNumThreads(is_gpu_session ? std::min(4, cpu_threads) : cpu_threads);
-        opts.SetInterOpNumThreads(1);
-    } catch (...) {
-    }
-}
-
 bool append_gpu_execution_provider(
     Ort::SessionOptions& opts,
     const std::string& provider,
@@ -438,7 +443,6 @@ bool append_gpu_execution_provider(
             // kSameAsRequested (1) prevents power-of-2 VRAM doubling so CUDA coexists with local LLMs
             cuda_opts.arena_extend_strategy = 1;
             cuda_opts.gpu_mem_limit = cuda_mem_limit_bytes.value_or(get_cuda_mem_limit_bytes());
-            cuda_opts.do_copy_in_default_stream = 1;
             opts.AppendExecutionProvider_CUDA(cuda_opts);
             return true;
         }

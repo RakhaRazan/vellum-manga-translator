@@ -216,8 +216,8 @@ struct AppContext {
         active_stage_index = 0;
     }
 
-    // Batch Session Keep-Alive & Automatic Idle VRAM Watchdog (30s poll, 180s idle timeout)
-    static constexpr int64_t kIdleVramTimeoutMs = 180000LL;
+    // Batch Session Keep-Alive & Automatic Idle VRAM Watchdog (30s poll, 600s idle timeout)
+    static constexpr int64_t kIdleVramTimeoutMs = 600000LL;
     std::atomic<int64_t> last_pipeline_activity_epoch_ms{0};
     std::atomic<int> active_pipeline_jobs{0};
     std::mutex unload_timer_mutex;
@@ -259,29 +259,6 @@ struct AppContext {
         if (inpainter) inpainter->unload();
         if (upscaler) upscaler->unload_all();
         pipeline::ModelManager::trim_process_heap();
-    }
-
-    void cancel_and_join_upscale_jobs() {
-        std::vector<std::shared_ptr<UpscaleArchiveJob>> jobs;
-        {
-            std::lock_guard<std::mutex> lock(upscale_jobs_mutex);
-            for (auto& kv : upscale_jobs) {
-                jobs.push_back(kv.second);
-            }
-        }
-        for (auto& job : jobs) {
-            {
-                std::lock_guard<std::mutex> lk(job->state_mutex);
-                job->cancel_requested = true;
-                job->pause_requested = false;
-            }
-            job->pause_cv.notify_all();
-        }
-        for (auto& job : jobs) {
-            if (job->worker.joinable()) {
-                job->worker.join();
-            }
-        }
     }
 
     void unload_all_sessions() {
@@ -459,6 +436,9 @@ struct AppContext {
         async_png_started = true;
         async_png_stop = false;
         async_png_thread = std::thread([this]() {
+#ifdef _WIN32
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
             while (true) {
                 AsyncPngJob job;
                 {
@@ -513,6 +493,29 @@ struct AppContext {
         });
     }
 
+    void start_async_png_writer() {
+        std::lock_guard<std::mutex> lock(async_png_mutex);
+        ensure_async_png_writer_started_locked();
+    }
+
+    void enqueue_async_png(
+        const std::string& image_id,
+        const fs::path& target_path,
+        std::vector<uint8_t> rgb,
+        int width,
+        int height) {
+        {
+            std::unique_lock<std::mutex> lock(async_png_mutex);
+            ensure_async_png_writer_started_locked();
+            async_png_cv.wait(lock, [this]() {
+                return async_png_stop || async_png_queue.size() < kMaxAsyncPngPending;
+            });
+            async_png_pending_ids.insert(image_id);
+            async_png_queue.push_back(AsyncPngJob{image_id, target_path, width, height, std::move(rgb)});
+        }
+        async_png_cv.notify_all();
+    }
+
     std::pair<std::string, std::string> enqueue_async_png_to_cache(
         std::vector<uint8_t> rgb,
         int width,
@@ -526,7 +529,7 @@ struct AppContext {
                       static_cast<unsigned long long>(now_ns & 0xFFFFFFFFFFULL),
                       static_cast<unsigned long long>(seq & 0xFFFFFFULL));
         const std::string image_id(id_buf);
-        const fs::path dir = cache_dir_override.empty() ? (fs::path("cache") / "images") : cache_dir_override;
+        const fs::path dir = cache_dir_override.empty() ? get_image_cache_dir() : cache_dir_override;
         const fs::path target_path = dir / (image_id + ".png");
 
         put_cached_rgb("cache:" + image_id, rgb.data(), width, height);
@@ -544,16 +547,20 @@ struct AppContext {
         return {image_id, "/api/cache/images/" + image_id + ".png"};
     }
 
-    void wait_for_pending_image(const std::string& ref) {
+    void wait_for_pending_image(const std::string& ref, int timeout_ms = 5000) {
         const std::string norm_id = normalize_pending_image_id(ref);
         if (norm_id.empty()) return;
         std::unique_lock<std::mutex> lock(async_png_mutex);
         if (async_png_pending_ids.find(norm_id) == async_png_pending_ids.end()) {
             return;
         }
-        async_png_cv.wait(lock, [this, &norm_id]() {
+        async_png_cv.wait_for(lock, std::chrono::milliseconds(std::max(1, timeout_ms)), [this, &norm_id]() {
             return async_png_pending_ids.find(norm_id) == async_png_pending_ids.end();
         });
+    }
+
+    void wait_for_path(const fs::path& p, int timeout_ms = 5000) {
+        wait_for_pending_image(p.filename().string(), timeout_ms);
     }
 
     void stop_async_png_writer() {

@@ -144,7 +144,6 @@ export default function App() {
   const [activeProfileSlug, setActiveProfileSlug] = useState('');
   const [profilesVersion, setProfilesVersion] = useState(0);
   const [isBatchQueueOpen, setIsBatchQueueOpen] = useState(false);
-  const [batchQueueMode, setBatchQueueMode] = useState('tl');
   const [isBatchQueueMinimized, setIsBatchQueueMinimized] = useState(false);
   const [batchQueueMode, setBatchQueueMode] = useState('tl'); // 'tl' | 'tl_upscale' | 'upscale'
   const [queueItems, setQueueItems] = useState(() => loadPersistedQueueItems());
@@ -795,41 +794,6 @@ export default function App() {
     runStagesForPages(targetIds, stagesToRun);
   }, [runStagesForPages, skipCompleted]);
 
-  const handleUpscaleProject = useCallback(async () => {
-    const allPages = useEditorStore.getState().pages;
-    if (!allPages || allPages.length === 0) return;
-    setIsPipelineRunning(true);
-    let lastModelLabel = '';
-    try {
-      for (let i = 0; i < allPages.length; i += 1) {
-        if (batchCancelRef.current) break;
-        setPipelineProgress({
-          stage: 'upscale',
-          currentPageIndex: i + 1,
-          totalPages: allPages.length,
-          stageIndex: 1,
-          totalStages: 1,
-          modelLabel: lastModelLabel,
-          startedAt: Date.now(),
-        });
-        const res = await runSingleStageOnPage(allPages[i].id, 'upscale');
-        if (res?.modelLabel) {
-          lastModelLabel = res.modelLabel;
-          setPipelineProgress((prev) =>
-            prev ? { ...prev, modelLabel: lastModelLabel } : prev
-          );
-        }
-      }
-      setStatusBanner({
-        type: 'success',
-        message: `Upscaled ${allPages.length} page(s).`,
-      });
-    } finally {
-      setIsPipelineRunning(false);
-      setPipelineProgress(null);
-    }
-  }, [runSingleStageOnPage]);
-
   const handleProcessProject = useCallback(() => {
     const state = useEditorStore.getState();
     const stages = ['detect', 'ocr', 'inpaint', 'translate'].filter((k) =>
@@ -961,7 +925,6 @@ export default function App() {
           if (x2 > x1 && y2 > y1) {
             let maskPngBase64 = null;
             const maskCanvas = document.createElement('canvas');
-            let maskPngBase64 = '';
             try {
               maskCanvas.width = imgW;
               maskCanvas.height = imgH;

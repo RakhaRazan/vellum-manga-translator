@@ -491,7 +491,8 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             vellum::detector::PageDetectionResult v2_res;
             {
                 std::lock_guard<std::mutex> lock(ctx.inference_mutex);
-                if (pipeline::is_vram_tight(1024)) {
+                const uint64_t vram_tight_mb = keep_hint.keep_alive.value_or(false) ? 1280ULL : 2560ULL;
+                if (pipeline::is_vram_tight(vram_tight_mb)) {
                     if (ctx.ocr_engine) ctx.ocr_engine->unload();
                     if (ctx.inpainter) ctx.inpainter->unload();
                 }
@@ -502,9 +503,15 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                     ctx.detector_v2 = vellum::detector::DetectorFactory::create(target_backend);
                     ctx.detector_v2_backend = target_backend;
                 }
+                const auto t_load0 = std::chrono::steady_clock::now();
                 ctx.detector_v2->load(v2_cfg);
+                const auto t_run0 = std::chrono::steady_clock::now();
                 v2_res = vellum::detector::AdaptiveTiler::detectPage(
                     *ctx.detector_v2, rgb_ptr, img_w, img_h, upload.filename, v2_cfg);
+                const auto t_run1 = std::chrono::steady_clock::now();
+                const double det_load_ms = std::chrono::duration<double, std::milli>(t_run0 - t_load0).count();
+                const double det_run_ms = std::chrono::duration<double, std::milli>(t_run1 - t_run0).count();
+                std::fprintf(stderr, "[STAGE-TIMING] stage=detect load_ms=%.1f run_ms=%.1f\n", det_load_ms, det_run_ms);
 
                 // Active Hybrid Fusion (YOLO11m-Seg + ComicTextDetector):
                 // Whenever comictextdetector.pt.onnx exists and detector_precision != "fast",
@@ -1151,6 +1158,8 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                     }
                 }
             }
+            // Cooperative 8ms yield for clean 60 Hz Windows DWM frames after heavy GPU detect
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
             if (!v2_cfg.export_dir.empty()) {
                 vellum::detector::exportPageArtifacts(v2_res, rgb_ptr, img_w, img_h, v2_cfg);
             }
@@ -1454,17 +1463,24 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             pipeline::OcrStageResult ocr_res;
             {
                 std::lock_guard<std::mutex> lock(ctx.inference_mutex);
-                if (pipeline::is_vram_tight(1024)) {
+                const uint64_t vram_tight_mb = keep_hint.keep_alive.value_or(false) ? 1280ULL : 2560ULL;
+                if (pipeline::is_vram_tight(vram_tight_mb)) {
                     if (ctx.detector) ctx.detector->unload();
                     if (ctx.detector_v2) ctx.detector_v2->unload();
                     if (ctx.inpainter) ctx.inpainter->unload();
                 }
+                const auto t_ocr0 = std::chrono::steady_clock::now();
                 ocr_res = ctx.ocr_engine->recognize_from_bytes(
                     reinterpret_cast<const uint8_t*>(upload.content.data()),
                     upload.content.size(),
                     parsed_bubbles,
                     opts);
+                const double ocr_run_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_ocr0).count();
+                std::fprintf(stderr, "[STAGE-TIMING] stage=ocr load_ms=0.0 run_ms=%.1f\n", ocr_run_ms);
             }
+            // Cooperative 8ms yield for clean 60 Hz Windows DWM frames after heavy GPU OCR
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
             if (want_auto_unload) {
                 if (keep_hint.unload_after) {
                     ctx.unload_all_sessions();
@@ -1576,13 +1592,16 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             std::vector<pipeline::OcrStageResult> batch_out;
             {
                 std::lock_guard<std::mutex> lock(ctx.inference_mutex);
-                if (pipeline::is_vram_tight(1024)) {
+                const uint64_t vram_tight_mb = keep_alive ? 1280ULL : 2560ULL;
+                if (pipeline::is_vram_tight(vram_tight_mb)) {
                     if (ctx.detector) ctx.detector->unload();
                     if (ctx.detector_v2) ctx.detector_v2->unload();
                     if (ctx.inpainter) ctx.inpainter->unload();
                 }
                 batch_out = ctx.ocr_engine->recognize_pages_batch(inputs, opts);
             }
+            // Cooperative 8ms yield for clean 60 Hz Windows DWM frames after heavy GPU OCR batch
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
             if (want_auto_unload) {
                 if (unload_after) ctx.unload_all_sessions();
                 else if (keep_alive) ctx.schedule_deferred_unload(60);
@@ -1900,13 +1919,20 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             pipeline::InpaintResult inpaint_res;
             {
                 std::lock_guard<std::mutex> lock(ctx.inference_mutex);
-                if (pipeline::is_vram_tight(1024)) {
+                const uint64_t vram_tight_mb = keep_hint.keep_alive.value_or(false) ? 1280ULL : 2560ULL;
+                if (pipeline::is_vram_tight(vram_tight_mb)) {
                     if (ctx.detector) ctx.detector->unload();
                     if (ctx.detector_v2) ctx.detector_v2->unload();
                     if (ctx.ocr_engine) ctx.ocr_engine->unload();
                 }
+                const auto t_inp0 = std::chrono::steady_clock::now();
                 inpaint_res = ctx.inpainter->inpaint_rgb(rgb_image.data(), orig_w, orig_h, working_mask, opts);
+                const double inp_run_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_inp0).count();
+                std::fprintf(stderr, "[STAGE-TIMING] stage=inpaint load_ms=0.0 run_ms=%.1f\n", inp_run_ms);
             }
+            // Cooperative 8ms yield for clean 60 Hz Windows DWM frames after heavy GPU inpaint
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
             if (want_auto_unload) {
                 if (keep_hint.unload_after) {
                     ctx.unload_all_sessions();
@@ -2429,7 +2455,11 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                 }
             }
 
+            const auto t_tr0 = std::chrono::steady_clock::now();
             const auto translation_res = translator.translate_blocks(dialogue_inputs, req_opts);
+            const double tr_run_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_tr0).count();
+            std::fprintf(stderr, "[STAGE-TIMING] stage=translate load_ms=0.0 run_ms=%.1f\n", tr_run_ms);
             json translated_blocks = build_translated_blocks_json(
                 input_items, translation_res.translations);
 
@@ -2587,7 +2617,11 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                 req_opts.use_history = body["use_history"].get<bool>();
             }
 
+            const auto t_tr0 = std::chrono::steady_clock::now();
             const auto translation_res = translator.translate_blocks(dialogue_inputs, req_opts);
+            const double tr_run_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_tr0).count();
+            std::fprintf(stderr, "[STAGE-TIMING] stage=translate load_ms=0.0 run_ms=%.1f\n", tr_run_ms);
             json retranslated_blocks = build_translated_blocks_json(
                 input_items, translation_res.translations);
 
@@ -3142,19 +3176,20 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                     async_req_opts.use_history = translation_overrides["use_history"].get<bool>();
                 }
 
+                // Stage 3: Tile-Based LaMa Inpainting + Solid-Bubble Clean Erase
+                // Run synchronously BEFORE Stage 4 LLM so LaMa CUDA tiles never contend with local LM Studio VRAM.
+                inpaint_opts.bboxes = detected_bboxes;
+                inpaint_opts.refine_mask = false;
+                inpaint_result = ctx.inpainter->inpaint_rgb(
+                    rgb_image.data(), orig_w, orig_h, page_mask, inpaint_opts);
+                ctx.set_live_stage("translate", active_llm_name, 4, 4);
+
                 trans_future = std::async(
                     std::launch::async,
                     [&translator, dialogues = std::move(async_dialogues), req_opts = std::move(async_req_opts)]() {
                         return translator->translate_blocks(dialogues, req_opts);
                     });
                 trans_started = true;
-
-                // Stage 3: Tile-Based LaMa Inpainting + Solid-Bubble Clean Erase
-                inpaint_opts.bboxes = detected_bboxes;
-                inpaint_opts.refine_mask = false;
-                inpaint_result = ctx.inpainter->inpaint_rgb(
-                    rgb_image.data(), orig_w, orig_h, page_mask, inpaint_opts);
-                ctx.set_live_stage("translate", active_llm_name, 4, 4);
 
                 // Unload VRAM immediately once after the final page of a batch (or under memory pressure)
                 if (want_auto_unload &&
@@ -3180,13 +3215,18 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                 }
             }
 
-            const auto cleaned_png = pipeline::LamaInpainter::encode_rgb_png(
-                inpaint_result.rgb, inpaint_result.width, inpaint_result.height);
-            std::tie(cleaned_image_id, cleaned_image_url) = save_inpainted_png_to_cache(cleaned_png);
-            cleaned_image_payload = include_base64
-                ? ("data:image/png;base64," +
-                   util::base64_encode(cleaned_png.data(), cleaned_png.size()))
-                : cleaned_image_url;
+            if (include_base64) {
+                const auto cleaned_png = pipeline::LamaInpainter::encode_rgb_png(
+                    inpaint_result.rgb, inpaint_result.width, inpaint_result.height);
+                std::tie(cleaned_image_id, cleaned_image_url) = save_inpainted_png_to_cache(cleaned_png);
+                cleaned_image_payload =
+                    "data:image/png;base64," +
+                    util::base64_encode(cleaned_png.data(), cleaned_png.size());
+            } else {
+                std::tie(cleaned_image_id, cleaned_image_url) = ctx.enqueue_async_png_to_cache(
+                    std::move(inpaint_result.rgb), inpaint_result.width, inpaint_result.height);
+                cleaned_image_payload = cleaned_image_url;
+            }
 
             // Free large per-page uncompressed image/mask buffers before waiting on Stage 4 LLM HTTP
             page_mask.clear();
@@ -3409,7 +3449,11 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             send_json(res, {{"detail", "Invalid JSON object in /api/stage/upscale request body."}}, 400);
             return;
         }
-        const std::string image_id = body.value("image_id", std::string(""));
+        std::string image_id = body.value("image_id", std::string(""));
+        if (util::trim_ascii(image_id).empty()) {
+            const std::string fallback_url = body.value("image_url", std::string(""));
+            if (!util::trim_ascii(fallback_url).empty()) image_id = fallback_url;
+        }
         if (util::trim_ascii(image_id).empty()) {
             send_json(res, {{"detail", "Missing required 'image_id' in /api/stage/upscale."}}, 400);
             return;

@@ -575,19 +575,11 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
             }
 
             // Initialize per-session MVB v2 controller when total_pages & target_volume_mb are provided
-            const json settings_mvb = ctx.settings_manager.load();
-            int target_volume_mb = std::clamp(settings_mvb.value("upscale_target_volume_mb", 0), 0, 100000);
-            if (body.contains("target_volume_mb") && body["target_volume_mb"].is_number()) {
-                target_volume_mb = std::clamp(body["target_volume_mb"].get<int>(), 0, 100000);
-            }
-            const int total_pages = (body.contains("total_pages") && body["total_pages"].is_number())
-                ? std::max(0, body["total_pages"].get<int>())
-                : 0;
             if (target_volume_mb > 0 && total_pages > 0) {
                 std::lock_guard<std::mutex> mlk(g_session_mvb_mutex);
                 ExportSessionMvb sm;
                 sm.controller = std::make_unique<VolumeBudgetController>(
-                    target_volume_mb, static_cast<size_t>(total_pages), /*has_rendered_text=*/true);
+                    target_volume_mb, total_pages, /*has_rendered_text=*/true);
                 sm.format = st_format;
                 sm.image_format = st_img_fmt;
                 sm.jpeg_quality = st_jpg_q;
@@ -717,7 +709,7 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
                     write_ptr,
                     write_len,
                     &write_err)) {
-                std::vector<uint8_t>().swap(controlled_bytes);
+                std::vector<uint8_t>().swap(mvb_encoded);
                 send_json(res, {{"detail", "Failed to write export page to disk: " + write_err}}, 500);
                 return;
             }
@@ -820,9 +812,6 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
                     return;
                 }
 
-                const MvbStats mvb_stats = mvb_active
-                    ? st.mvb_controller->stats(file_size)
-                    : MvbStats{};
                 st.mvb_controller.reset();
                 st.mvb_mutex.reset();
 

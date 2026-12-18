@@ -743,13 +743,15 @@ PageDetectionResult Yolo11SegBackend::detectPage(
         : computeAutoMarginTrim(active_rgb, width, height);
     const LetterboxInfo lb = computeLetterbox(trim.w, trim.h, dst_w, dst_h);
 
-    std::vector<float> input_fp32;
+    std::vector<float> local_fp32;
+    std::vector<float>& input_fp32 = config.is_subpass ? local_fp32 : scratch_input_fp32_;
     letterboxRgbToNchwFloat(active_rgb, width, trim, lb, dst_w, dst_h, input_fp32);
 
     const std::array<int64_t, 4> input_shape{1, 3, dst_h, dst_w};
     Ort::MemoryInfo mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 
-    std::vector<Ort::Float16_t> input_fp16;
+    std::vector<Ort::Float16_t> local_fp16;
+    std::vector<Ort::Float16_t>& input_fp16 = config.is_subpass ? local_fp16 : scratch_input_fp16_;
     Ort::Value input_tensor{nullptr};
     if (input_elem_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
         input_fp16.resize(input_fp32.size());
@@ -1194,14 +1196,14 @@ PageDetectionResult Yolo11SegBackend::detectPage(
     }
 
     // Dark-Region Invert Rescue Pass (0 MB extra VRAM, extreme_balloon_sensitivity >= 75):
-    // Find dark high-contrast regions (bg_median < 80 containing bright white text strokes)
-    // not yet covered by YOLO11m-Seg, invert the padded crop, and segment to extract crisp
-    // instance masks for inverted black oval and spiky black corner-clipped bubbles.
+    // Gate strictly to genuinely dark pages (mean_luma < 80) so bright/normal manga pages
+    // never pay 2x detection latency.
     if (!config.is_subpass && config.extreme_balloon_sensitivity >= 75 && width >= 64 && height >= 64) {
         constexpr int kDs = 4;
         const int dw = std::max(1, width / kDs);
         const int dh = std::max(1, height / kDs);
         const size_t dtotal = static_cast<size_t>(dw) * static_cast<size_t>(dh);
+        uint64_t luma_sum = 0;
         std::vector<uint8_t> dark_map(dtotal, 0);
         for (int dy = 0; dy < dh; ++dy) {
             const int sy = std::min(height - 1, dy * kDs + kDs / 2);
@@ -1210,11 +1212,15 @@ PageDetectionResult Yolo11SegBackend::detectPage(
             for (int dx = 0; dx < dw; ++dx) {
                 const int sx = std::min(width - 1, dx * kDs + kDs / 2);
                 const size_t off = srow + static_cast<size_t>(sx) * 3ULL;
-                if (rgbLuma(active_rgb[off], active_rgb[off + 1], active_rgb[off + 2]) < 80) {
+                const int lum = rgbLuma(active_rgb[off], active_rgb[off + 1], active_rgb[off + 2]);
+                luma_sum += static_cast<uint64_t>(lum);
+                if (lum < 80) {
                     dark_map[drow + static_cast<size_t>(dx)] = 1;
                 }
             }
         }
+        const float mean_luma = (dtotal > 0) ? (static_cast<float>(luma_sum) / static_cast<float>(dtotal)) : 255.0f;
+        if (mean_luma < 80.0f) {
 
         // Fill tiny bright text holes inside dark regions by 1px closing on downsampled map
         // so white letters don't split a black bubble into disconnected pieces.
@@ -1482,6 +1488,7 @@ PageDetectionResult Yolo11SegBackend::detectPage(
                 }
             }
         }
+        }  // if (mean_luma < 80.0f)
     }
 
     if (!config.is_subpass) {

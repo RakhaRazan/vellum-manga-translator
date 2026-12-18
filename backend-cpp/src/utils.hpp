@@ -160,6 +160,8 @@ inline fs::path get_executable_dir() {
     return exe_path.parent_path();
 }
 
+inline bool is_directory_writable(const fs::path& dir);
+
 inline fs::path get_portable_root_dir() {
     const fs::path exe_dir = get_executable_dir();
     auto has_root_markers = [](const fs::path& dir) -> bool {
@@ -206,11 +208,16 @@ inline fs::path get_portable_root_dir() {
         cursor = parent;
     }
 
-    if (is_dir_writable(exe_dir)) {
+    if (is_directory_writable(exe_dir)) {
         return exe_dir;
     }
-    if (const fs::path fallback = local_appdata_fallback(); !fallback.empty()) {
-        return fallback;
+    if (auto local_app_data = get_env_wide(L"LOCALAPPDATA")) {
+        fs::path fallback = fs::path(*local_app_data) / L"Vellum";
+        std::error_code ec;
+        fs::create_directories(fallback, ec);
+        if (!ec) {
+            return fallback;
+        }
     }
     return exe_dir;
 }

@@ -179,9 +179,7 @@ private:
         const std::string& slot_name,
         const std::filesystem::path& model_path,
         const std::string& model_id,
-        bool force_cpu,
-        bool& cold_start_out,
-        double& warmup_ms_out);
+        bool force_cpu);
 
     std::vector<uint8_t> run_tiled_onnx_locked(
         LoadedSlot& slot,

@@ -1073,7 +1073,19 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
     };
 
     server.Get("/api/storage/stats", [resolve_storage_dir](const httplib::Request&, httplib::Response& res) {
-        auto scan_dir = [](const fs::path& dir) -> json {
+        auto is_under_cuda_jit = [](const fs::path& rel) -> bool {
+            for (const auto& part : rel) {
+                if (util::to_lower_ascii(util::path_to_utf8(part)) == "cuda_jit") {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto scan_dir = [&is_under_cuda_jit](
+                            const fs::path& dir,
+                            bool exclude_cuda_jit = false,
+                            uint64_t* cuda_jit_bytes_out = nullptr,
+                            uint64_t* cuda_jit_files_out = nullptr) -> json {
             uint64_t total_bytes = 0;
             uint64_t file_count = 0;
             uint64_t folder_count = 0;
@@ -1085,13 +1097,26 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
                 while (!ec && it != end) {
                     try {
                         std::error_code entry_ec;
+                        bool in_cuda_jit = false;
+                        if (exclude_cuda_jit) {
+                            std::error_code rel_ec;
+                            const fs::path rel = fs::relative(it->path(), dir, rel_ec);
+                            in_cuda_jit = !rel_ec && is_under_cuda_jit(rel);
+                        }
                         if (it->is_directory(entry_ec) && !entry_ec) {
-                            ++folder_count;
+                            if (!in_cuda_jit) {
+                                ++folder_count;
+                            }
                         } else if (it->is_regular_file(entry_ec) && !entry_ec) {
                             const uint64_t sz = static_cast<uint64_t>(it->file_size(entry_ec));
                             if (!entry_ec) {
-                                total_bytes += sz;
-                                ++file_count;
+                                if (in_cuda_jit) {
+                                    if (cuda_jit_bytes_out) *cuda_jit_bytes_out += sz;
+                                    if (cuda_jit_files_out) ++(*cuda_jit_files_out);
+                                } else {
+                                    total_bytes += sz;
+                                    ++file_count;
+                                }
                             }
                         }
                     } catch (const fs::filesystem_error&) {
@@ -1112,7 +1137,10 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
                 {"folders", folder_count},
             };
         };
-        const json cache_s = scan_dir(resolve_storage_dir("cache"));
+        uint64_t cuda_jit_bytes = 0;
+        uint64_t cuda_jit_files = 0;
+        const json cache_s = scan_dir(
+            resolve_storage_dir("cache"), true, &cuda_jit_bytes, &cuda_jit_files);
         const json proj_s = scan_dir(resolve_storage_dir("projects_cache"));
         const json models_s = scan_dir(resolve_storage_dir("models"));
         const json release_s = scan_dir(resolve_storage_dir("release"));
@@ -1134,6 +1162,8 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
                 {"release", release_s},
             }},
             {"cache_bytes", cache_bytes},
+            {"cuda_jit_bytes", cuda_jit_bytes},
+            {"cuda_jit_files", cuda_jit_files},
             {"projects_cache_bytes", projects_cache_bytes},
             {"models_bytes", models_bytes},
             {"release_bytes", release_bytes},
@@ -1220,8 +1250,10 @@ void register_system_routes(httplib::Server& server, AppContext& ctx) {
             if (!fs::is_directory(dir, dir_ec) || dir_ec) continue;
 
             if (tname == "cache") {
+                // Strictly target temporary subdirectories; never touch persistent cuda_jit GPU shader cache
                 const std::vector<fs::path> scan_roots = {dir / L"images", dir / L"thumbs", dir / L"exports"};
                 for (const auto& root : scan_roots) {
+                    if (util::to_lower_ascii(util::path_to_utf8(root.filename())) == "cuda_jit") continue;
                     std::error_code root_ec;
                     if (!fs::is_directory(root, root_ec) || root_ec) continue;
                     std::vector<fs::path> to_delete;

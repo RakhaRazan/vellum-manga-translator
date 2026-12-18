@@ -1660,10 +1660,10 @@ std::vector<std::string> OcrEngine::run_manga_ocr_batch(
             ? make_shrink_run_options(true, is_cuda_enc)
             : Ort::RunOptions{nullptr};
 
-        // Zero-Copy GPU `encoder_hidden_states` via Ort::IoBinding on CUDAExecutionProvider:
-        // keeps encoder output resident on CUDA GPU across all autoregressive decoder steps.
+        // SAFETY: Cross-session Ort::IoBinding on CUDA causes 0xc0000005 in onnxruntime_providers_cuda.dll on ORT 1.24.
+        // Always use the safe host-backed encoder_hidden_states path below.
         bool iobinding_done = false;
-        if (is_cuda_enc && is_cuda_dec) {
+        if (false && is_cuda_enc && is_cuda_dec) {
             try {
                 Ort::MemoryInfo cuda_mem("Cuda", OrtArenaAllocator, 0, OrtMemTypeDefault);
                 Ort::IoBinding enc_binding(*manga_enc_session_->session);
@@ -2140,8 +2140,8 @@ std::string OcrEngine::decode_baberu_from_vision_embeds(
             const bool any_conf =
                 (math_ocr::jaConfusableTransitionBonus(prev_tok, baberuTokView(topk[0].second)) != 0.0f) ||
                 (math_ocr::jaConfusableTransitionBonus(prev_tok, baberuTokView(topk[1].second)) != 0.0f);
-            // Fast-path 1x greedy when p1 >= 0.85 (and >= 0.92 if JA confusable); escalate to B=3 only when uncertain.
-            const bool stay_greedy = (beams.size() == 1) && (top1_prob >= (any_conf ? 0.92f : 0.85f));
+            // Conservative confidence-gated beam search: stay 1x greedy when p1 >= 0.90 (and >= 0.94 if JA confusable); escalate to B=3 only when uncertain.
+            const bool stay_greedy = (beams.size() == 1) && (top1_prob >= (any_conf ? 0.94f : 0.90f));
             const size_t expand_k = stay_greedy ? 1 : kBeamWidth;
 
             const float step_entropy = math_nlp::computeLogitEntropyBits(logits.data(), vocab_sz);
@@ -3514,7 +3514,9 @@ std::vector<std::string> OcrEngine::recognize_rapid_page_batched(const std::vect
         strip_imgs.reserve(all_strips.size());
         for (auto& sr : all_strips) strip_imgs.push_back(std::move(sr.img));
 
-        const auto batch_res = run_ppocr_rec_batch(strip_imgs, /*max_batch=*/16);
+        const uint64_t free_vram_mb = query_free_vram_mb();
+        const size_t rapid_max_batch = (free_vram_mb > 0ULL && free_vram_mb < 2200ULL) ? 8 : 16;
+        const auto batch_res = run_ppocr_rec_batch(strip_imgs, rapid_max_batch);
         std::vector<double> conf_sum(n, 0.0);
         std::vector<int> conf_cnt(n, 0);
         for (size_t k = 0; k < batch_res.size(); ++k) {
@@ -3551,6 +3553,9 @@ std::vector<std::string> OcrEngine::recognize_rapid_page_batched(const std::vect
             workers.reserve(num_workers);
             for (size_t w = 0; w < num_workers; ++w) {
                 workers.emplace_back([&]() {
+#ifdef _WIN32
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
                     for (size_t k = next_k.fetch_add(1, std::memory_order_relaxed);
                          k < fb_indices.size();
                          k = next_k.fetch_add(1, std::memory_order_relaxed)) {
@@ -3913,13 +3918,9 @@ OcrStageResult OcrEngine::recognize_rgb(
             const bool is_dml_manga =
                 (manga_enc_session_.has_value() &&
                  manga_enc_session_->active_provider == "DmlExecutionProvider");
-            const size_t cuda_max_batch = is_dml_manga
-                ? 4
-                : ((manga_enc_session_.has_value() &&
-                    manga_enc_session_->active_provider == "CUDAExecutionProvider" &&
-                    !is_vram_tight(1800))
-                       ? 12
-                       : 8);
+            const uint64_t free_vram_mb = query_free_vram_mb();
+            const size_t vram_aware_max_batch = (free_vram_mb > 0ULL && free_vram_mb < 2200ULL) ? 4 : 8;
+            const size_t cuda_max_batch = is_dml_manga ? 4 : vram_aware_max_batch;
             const auto batch_texts = run_manga_ocr_batch(batch_crops, cuda_max_batch, &batch_entropies);
             std::vector<float> owner_ent_sum(bubbles.size(), 0.0f);
             std::vector<int> owner_ent_cnt(bubbles.size(), 0);
@@ -3953,13 +3954,9 @@ OcrStageResult OcrEngine::recognize_rgb(
             }
             if (!fallback_crops.empty()) {
                 std::vector<float> fb_entropies;
-                const size_t fb_max_batch = is_dml_manga
-                    ? 4
-                    : ((manga_enc_session_.has_value() &&
-                        manga_enc_session_->active_provider == "CUDAExecutionProvider" &&
-                        !is_vram_tight(1800))
-                           ? 12
-                           : 8);
+                const uint64_t fb_free_vram_mb = query_free_vram_mb();
+                const size_t fb_vram_batch = (fb_free_vram_mb > 0ULL && fb_free_vram_mb < 2200ULL) ? 4 : 8;
+                const size_t fb_max_batch = is_dml_manga ? 4 : fb_vram_batch;
                 const auto fb_texts = run_manga_ocr_batch(fallback_crops, fb_max_batch, &fb_entropies);
                 for (size_t k = 0; k < fb_texts.size(); ++k) {
                     recognized_texts[fallback_owners[k]] = util::trim_ascii(fb_texts[k]);
@@ -4002,8 +3999,12 @@ OcrStageResult OcrEngine::recognize_rgb(
             constexpr int kImgSize = 224;
             constexpr size_t kPlane = static_cast<size_t>(kImgSize) * static_cast<size_t>(kImgSize);
             constexpr size_t kImgStride = 3ULL * kPlane;
+            const uint64_t baberu_free_vram_mb = query_free_vram_mb();
             const size_t kMaxBatch =
-                (baberu_vis_session_->active_provider == "DmlExecutionProvider") ? 4 : 8;
+                (baberu_vis_session_->active_provider == "DmlExecutionProvider" ||
+                 (baberu_free_vram_mb > 0ULL && baberu_free_vram_mb < 2200ULL))
+                    ? 4
+                    : 8;
             Ort::MemoryInfo mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
             const char* vis_in_names[] = {"pixel_values"};
             const char* vis_out_names[] = {"vision_embeds"};
@@ -4073,6 +4074,9 @@ OcrStageResult OcrEngine::recognize_rgb(
 
             for (size_t w = 0; w < num_workers; ++w) {
                 workers.emplace_back([&]() {
+#ifdef _WIN32
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
                     try {
                         for (size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
                              idx < bubbles.size();
@@ -4318,9 +4322,11 @@ std::vector<OcrStageResult> OcrEngine::recognize_pages_batch(
             }
 
             if (!all_crops.empty()) {
+                const uint64_t batch_free_vram_mb = query_free_vram_mb();
                 const size_t cuda_max_batch =
-                    (manga_enc_session_->active_provider == "CUDAExecutionProvider" && !is_vram_tight(1800))
-                        ? 12
+                    (manga_enc_session_->active_provider == "DmlExecutionProvider" ||
+                     (batch_free_vram_mb > 0ULL && batch_free_vram_mb < 2200ULL))
+                        ? 4
                         : 8;
                 std::vector<float> entropies;
                 const auto texts = run_manga_ocr_batch(all_crops, cuda_max_batch, &entropies);
