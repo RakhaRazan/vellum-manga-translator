@@ -1,4 +1,4 @@
-# Vellum v3.2.0
+# Vellum
 
 A 100% portable, local-first desktop studio for translating, cleaning, typesetting, restoring, and AI-upscaling Japanese (`ja`), Korean (`ko`), and Chinese (`zh`) comics on Windows.
 
