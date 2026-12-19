@@ -100,7 +100,7 @@ inline void resize_rgb_bilinear_into(
                                   w10 * static_cast<float>(p10[c]) +
                                   w01 * static_cast<float>(p01[c]) +
                                   w11 * static_cast<float>(p11[c]);
-                out_px[c] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(val)), 0, 255));
+                out_px[c] = static_cast<uint8_t>(std::clamp(static_cast<int>(val + 0.5f), 0, 255));
             }
         }
     }

@@ -2204,7 +2204,12 @@ export default function App() {
         if (!res.ok || cancelled) return;
         const data = await res.json();
         if (!cancelled) {
-          setLiveBackendStage(data?.active ? data : null);
+          const next = data?.active ? data : null;
+          setLiveBackendStage((prev) => {
+            if (prev === next) return prev;
+            if (!prev || !next) return next;
+            return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+          });
         }
       } catch {
         // ignore transient poll errors

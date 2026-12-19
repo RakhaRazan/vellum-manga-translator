@@ -64,28 +64,32 @@ void dilateLInfBinary(
         }
     }
 
-    // Vertical pass
-    for (int x = 0; x < w; ++x) {
-        int count = 0;
-        const int init_hi = std::min(h - 1, r);
-        for (int y = 0; y <= init_hi; ++y) {
-            if (tmp[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] != 0) {
-                ++count;
+    // Vertical pass (row-major sequential access)
+    std::vector<int> col_count(static_cast<size_t>(w), 0);
+    const int init_hi = std::min(h - 1, r);
+    for (int y = 0; y <= init_hi; ++y) {
+        const uint8_t* trow = tmp.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            if (trow[x] != 0) ++col_count[static_cast<size_t>(x)];
+        }
+    }
+    for (int y = 0; y < h; ++y) {
+        uint8_t* drow = dst.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            if (col_count[static_cast<size_t>(x)] > 0) drow[x] = 1;
+        }
+        const int out_y = y - r;
+        if (out_y >= 0) {
+            const uint8_t* orow = tmp.data() + static_cast<size_t>(out_y) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                if (orow[x] != 0) --col_count[static_cast<size_t>(x)];
             }
         }
-        for (int y = 0; y < h; ++y) {
-            if (count > 0) {
-                dst[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] = 1;
-            }
-            const int out_y = y - r;
-            const int in_y = y + r + 1;
-            if (out_y >= 0 &&
-                tmp[static_cast<size_t>(out_y) * static_cast<size_t>(w) + static_cast<size_t>(x)] != 0) {
-                --count;
-            }
-            if (in_y < h &&
-                tmp[static_cast<size_t>(in_y) * static_cast<size_t>(w) + static_cast<size_t>(x)] != 0) {
-                ++count;
+        const int in_y = y + r + 1;
+        if (in_y < h) {
+            const uint8_t* irow = tmp.data() + static_cast<size_t>(in_y) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                if (irow[x] != 0) ++col_count[static_cast<size_t>(x)];
             }
         }
     }
@@ -133,28 +137,34 @@ void erodeLInfBinary(
         }
     }
 
-    // Vertical pass
-    for (int x = 0; x < w; ++x) {
-        int count = 0;
-        const int init_hi = std::min(h - 1, r);
-        for (int y = 0; y <= init_hi; ++y) {
-            if (tmp[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] != 0) {
-                ++count;
+    // Vertical pass (row-major sequential access)
+    std::vector<int> col_count(static_cast<size_t>(w), 0);
+    const int init_hi = std::min(h - 1, r);
+    for (int y = 0; y <= init_hi; ++y) {
+        const uint8_t* trow = tmp.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            if (trow[x] != 0) ++col_count[static_cast<size_t>(x)];
+        }
+    }
+    for (int y = 0; y < h; ++y) {
+        if (y >= r && y + r < h) {
+            uint8_t* drow = dst.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                if (col_count[static_cast<size_t>(x)] == need) drow[x] = 1;
             }
         }
-        for (int y = 0; y < h; ++y) {
-            if (y >= r && y + r < h && count == need) {
-                dst[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] = 1;
+        const int out_y = y - r;
+        if (out_y >= 0) {
+            const uint8_t* orow = tmp.data() + static_cast<size_t>(out_y) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                if (orow[x] != 0) --col_count[static_cast<size_t>(x)];
             }
-            const int out_y = y - r;
-            const int in_y = y + r + 1;
-            if (out_y >= 0 &&
-                tmp[static_cast<size_t>(out_y) * static_cast<size_t>(w) + static_cast<size_t>(x)] != 0) {
-                --count;
-            }
-            if (in_y < h &&
-                tmp[static_cast<size_t>(in_y) * static_cast<size_t>(w) + static_cast<size_t>(x)] != 0) {
-                ++count;
+        }
+        const int in_y = y + r + 1;
+        if (in_y < h) {
+            const uint8_t* irow = tmp.data() + static_cast<size_t>(in_y) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                if (irow[x] != 0) ++col_count[static_cast<size_t>(x)];
             }
         }
     }

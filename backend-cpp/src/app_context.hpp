@@ -333,7 +333,7 @@ struct AppContext {
         std::string key;
         int width = 0;
         int height = 0;
-        std::vector<uint8_t> rgb;
+        std::shared_ptr<const std::vector<uint8_t>> rgb;
     };
     static constexpr size_t kMaxCachedRgbPages = 3;
     std::mutex rgb_cache_mutex;
@@ -357,7 +357,11 @@ struct AppContext {
         return tag + "|" + std::to_string(size) + "|" + std::to_string(h);
     }
 
-    bool get_cached_rgb(const std::string& key, std::vector<uint8_t>& out_rgb, int& out_w, int& out_h) {
+    bool get_cached_rgb_shared(
+        const std::string& key,
+        std::shared_ptr<const std::vector<uint8_t>>& out_rgb,
+        int& out_w,
+        int& out_h) {
         std::lock_guard<std::mutex> lock(rgb_cache_mutex);
         for (size_t i = 0; i < rgb_cache_lru.size(); ++i) {
             if (rgb_cache_lru[i].key == key) {
@@ -370,15 +374,26 @@ struct AppContext {
                 out_rgb = back.rgb;
                 out_w = back.width;
                 out_h = back.height;
-                return true;
+                return static_cast<bool>(out_rgb);
             }
         }
         return false;
     }
 
+    bool get_cached_rgb(const std::string& key, std::vector<uint8_t>& out_rgb, int& out_w, int& out_h) {
+        std::shared_ptr<const std::vector<uint8_t>> shared;
+        if (!get_cached_rgb_shared(key, shared, out_w, out_h) || !shared) {
+            return false;
+        }
+        out_rgb = *shared;
+        return true;
+    }
+
     void put_cached_rgb(const std::string& key, const uint8_t* rgb, int w, int h) {
         if (!rgb || w <= 0 || h <= 0) return;
         const size_t byte_len = static_cast<size_t>(w) * static_cast<size_t>(h) * 3ULL;
+        // Allocate & copy RGB buffer outside mutex to avoid holding rgb_cache_mutex across 10-30 MB memcpy.
+        auto shared_buf = std::make_shared<std::vector<uint8_t>>(rgb, rgb + byte_len);
         std::lock_guard<std::mutex> lock(rgb_cache_mutex);
         for (size_t i = 0; i < rgb_cache_lru.size(); ++i) {
             if (rgb_cache_lru[i].key == key) {
@@ -393,7 +408,7 @@ struct AppContext {
         entry.key = key;
         entry.width = w;
         entry.height = h;
-        entry.rgb.assign(rgb, rgb + byte_len);
+        entry.rgb = std::move(shared_buf);
         rgb_cache_lru.push_back(std::move(entry));
     }
 
@@ -510,6 +525,9 @@ struct AppContext {
             async_png_cv.wait(lock, [this]() {
                 return async_png_stop || async_png_queue.size() < kMaxAsyncPngPending;
             });
+            if (async_png_stop) {
+                return;
+            }
             async_png_pending_ids.insert(image_id);
             async_png_queue.push_back(AsyncPngJob{image_id, target_path, width, height, std::move(rgb)});
         }
@@ -540,6 +558,9 @@ struct AppContext {
             async_png_cv.wait(lock, [this]() {
                 return async_png_stop || async_png_queue.size() < kMaxAsyncPngPending;
             });
+            if (async_png_stop) {
+                return {image_id, "/api/cache/images/" + image_id + ".png"};
+            }
             async_png_pending_ids.insert(image_id);
             async_png_queue.push_back(AsyncPngJob{image_id, target_path, width, height, std::move(rgb)});
         }

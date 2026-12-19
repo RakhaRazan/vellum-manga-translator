@@ -150,7 +150,7 @@ export default function ReadingPreviewModal({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, [isOpen, mode, readingDirection, onClose, pages, activePageId, onSelectPage]);
 
   useEffect(() => {
     if (!isOpen || mode !== 'webtoon') return;

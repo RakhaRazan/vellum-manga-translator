@@ -306,7 +306,8 @@ std::vector<uint8_t> flatten_pixels_to_rgb(
 }
 
 std::vector<uint8_t> encode_rgb_png(const uint8_t* rgb, int width, int height, bool smart_gray = false) {
-    stbi_write_png_compression_level = 1;
+    static const int kInitPngCompression = (stbi_write_png_compression_level = 1, 1);
+    (void)kInitPngCompression;
     std::vector<uint8_t> out;
     out.reserve(static_cast<size_t>(width) * static_cast<size_t>(height));
     if (smart_gray &&
@@ -383,53 +384,6 @@ std::vector<uint8_t> encode_rgb_jpg(const uint8_t* rgb, int width, int height, i
         return best_bytes;
     }
     return encodeAt(std::max(lo, std::min(95, clamped_q)));
-}
-
-struct NaturalSegment {
-    struct Token {
-        bool is_number = false;
-        uint64_t num = 0;
-        std::string text;
-    };
-    std::vector<Token> tokens;
-};
-
-std::vector<NaturalSegment> build_natural_key(const std::string& path_str) {
-    std::string norm = path_str;
-    std::replace(norm.begin(), norm.end(), '\\', '/');
-    while (!norm.empty() && norm.front() == '/') norm.erase(norm.begin());
-    while (!norm.empty() && norm.back() == '/') norm.pop_back();
-
-    std::vector<NaturalSegment> segments;
-    std::istringstream iss(norm);
-    std::string seg_str;
-    while (std::getline(iss, seg_str, '/')) {
-        NaturalSegment seg;
-        const std::string lower = util::to_lower_ascii(seg_str);
-        size_t i = 0;
-        while (i < lower.size()) {
-            if (std::isdigit(static_cast<unsigned char>(lower[i]))) {
-                size_t start = i;
-                uint64_t val = 0;
-                while (i < lower.size() && std::isdigit(static_cast<unsigned char>(lower[i]))) {
-                    const uint64_t digit = static_cast<uint64_t>(lower[i] - '0');
-                    if (val <= (UINT64_MAX - digit) / 10ULL) {
-                        val = val * 10ULL + digit;
-                    }
-                    ++i;
-                }
-                seg.tokens.push_back({true, val, lower.substr(start, i - start)});
-            } else {
-                size_t start = i;
-                while (i < lower.size() && !std::isdigit(static_cast<unsigned char>(lower[i]))) {
-                    ++i;
-                }
-                seg.tokens.push_back({false, 0, lower.substr(start, i - start)});
-            }
-        }
-        segments.push_back(std::move(seg));
-    }
-    return segments;
 }
 
 std::string sanitize_page_stem(const std::optional<std::string>& filename) {
@@ -875,30 +829,97 @@ std::vector<uint8_t> get_or_create_cached_thumbnail(
 // Natural Sort & Filename Helpers
 // -----------------------------------------------------------------------------
 
+// Zero-allocation two-pointer natural path comparator (identical ordering to token-based compare).
 bool natural_path_less(const std::string& a, const std::string& b) {
-    const auto ka = build_natural_key(a);
-    const auto kb = build_natural_key(b);
-    const size_t seg_count = std::min(ka.size(), kb.size());
-    for (size_t s = 0; s < seg_count; ++s) {
-        const auto& ta = ka[s].tokens;
-        const auto& tb = kb[s].tokens;
-        const size_t tok_count = std::min(ta.size(), tb.size());
-        for (size_t t = 0; t < tok_count; ++t) {
-            if (ta[t].is_number != tb[t].is_number) {
-                return ta[t].is_number && !tb[t].is_number;
+    auto is_sep = [](char c) noexcept { return c == '/' || c == '\\'; };
+    auto is_dig = [](char c) noexcept { return c >= '0' && c <= '9'; };
+    auto to_low = [](char c) noexcept -> unsigned char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A'))
+                                      : static_cast<unsigned char>(c);
+    };
+
+    auto trim_seps = [&](std::string_view sv) noexcept -> std::string_view {
+        size_t s = 0;
+        size_t e = sv.size();
+        while (s < e && is_sep(sv[s])) ++s;
+        while (e > s && is_sep(sv[e - 1])) --e;
+        return sv.substr(s, e - s);
+    };
+
+    auto next_seg = [&](std::string_view sv, size_t& pos) noexcept -> std::pair<bool, std::string_view> {
+        if (pos > sv.size()) return {false, {}};
+        if (pos == sv.size()) {
+            pos = sv.size() + 1;
+            return {false, {}};
+        }
+        const size_t start = pos;
+        while (pos < sv.size() && !is_sep(sv[pos])) ++pos;
+        const std::string_view seg = sv.substr(start, pos - start);
+        if (pos < sv.size()) {
+            ++pos;  // consume single separator (matches std::getline)
+        } else {
+            pos = sv.size() + 1;
+        }
+        return {true, seg};
+    };
+
+    const std::string_view va = trim_seps(a);
+    const std::string_view vb = trim_seps(b);
+    size_t pa = 0;
+    size_t pb = 0;
+
+    while (true) {
+        const auto [ha, sa] = next_seg(va, pa);
+        const auto [hb, sb] = next_seg(vb, pb);
+        if (!ha || !hb) {
+            if (ha != hb) return !ha && hb;
+            break;
+        }
+
+        size_t ia = 0;
+        size_t ib = 0;
+        while (ia < sa.size() && ib < sb.size()) {
+            const bool da = is_dig(sa[ia]);
+            const bool db = is_dig(sb[ib]);
+            if (da != db) {
+                return da && !db;
             }
-            if (ta[t].is_number) {
-                if (ta[t].num != tb[t].num) return ta[t].num < tb[t].num;
-                if (ta[t].text.size() != tb[t].text.size()) {
-                    return ta[t].text.size() < tb[t].text.size();
+            if (da) {
+                const size_t sa0 = ia;
+                uint64_t na = 0;
+                while (ia < sa.size() && is_dig(sa[ia])) {
+                    const uint64_t digit = static_cast<uint64_t>(sa[ia] - '0');
+                    if (na <= (UINT64_MAX - digit) / 10ULL) na = na * 10ULL + digit;
+                    ++ia;
                 }
+                const size_t sb0 = ib;
+                uint64_t nb = 0;
+                while (ib < sb.size() && is_dig(sb[ib])) {
+                    const uint64_t digit = static_cast<uint64_t>(sb[ib] - '0');
+                    if (nb <= (UINT64_MAX - digit) / 10ULL) nb = nb * 10ULL + digit;
+                    ++ib;
+                }
+                if (na != nb) return na < nb;
+                const size_t la = ia - sa0;
+                const size_t lb = ib - sb0;
+                if (la != lb) return la < lb;
             } else {
-                if (ta[t].text != tb[t].text) return ta[t].text < tb[t].text;
+                while (ia < sa.size() && ib < sb.size() && !is_dig(sa[ia]) && !is_dig(sb[ib])) {
+                    const unsigned char ca = to_low(sa[ia]);
+                    const unsigned char cb = to_low(sb[ib]);
+                    if (ca != cb) return ca < cb;
+                    ++ia;
+                    ++ib;
+                }
+                const bool a_more = (ia < sa.size() && !is_dig(sa[ia]));
+                const bool b_more = (ib < sb.size() && !is_dig(sb[ib]));
+                if (a_more != b_more) return !a_more && b_more;
             }
         }
-        if (ta.size() != tb.size()) return ta.size() < tb.size();
+        if (ia != sa.size() || ib != sb.size()) {
+            return ia == sa.size();
+        }
     }
-    if (ka.size() != kb.size()) return ka.size() < kb.size();
     return a < b;
 }
 
@@ -1456,20 +1477,19 @@ std::vector<ExtractedArchivePage> extract_archive_pages(
     std::error_code dir_ec;
     fs::create_directories(output_dir, dir_ec);
 
-    const fs::path tmp_archive = output_dir / util::utf8_to_wide("tmp_import_" + util::generate_uuid_hex() + ".cbz");
-    std::string write_err;
-    if (!util::atomic_write_bytes(tmp_archive, archive_bytes.data(), archive_bytes.size(), &write_err)) {
-        throw ArchiveImportError("Failed to stage temporary archive file on disk: " + write_err);
+    // Parse ZIP directly from memory via miniz (avoids writing a temp copy to disk & re-reading).
+    mz_zip_archive zip{};
+    if (!mz_zip_reader_init_mem(&zip, archive_bytes.data(), archive_bytes.size(), 0)) {
+        throw ArchiveImportError("Invalid or corrupted ZIP/CBZ archive.");
     }
-    struct TempFileGuard {
-        fs::path p;
-        ~TempFileGuard() {
-            std::error_code ec;
-            fs::remove(p, ec);
+    struct ZipReaderGuard {
+        mz_zip_archive* z = nullptr;
+        ~ZipReaderGuard() {
+            if (z) mz_zip_reader_end(z);
         }
-    } tmp_guard{tmp_archive};
+    } zip_guard{&zip};
 
-    return extract_archive_pages_from_file(tmp_archive, output_dir, max_pages);
+    return extract_archive_pages_from_zip_handle(zip, output_dir, max_pages);
 }
 
 // -----------------------------------------------------------------------------
@@ -1528,6 +1548,24 @@ std::vector<uint8_t> build_cbz_bytes(
             }
             encoded = raw;
             ext = "webp";
+        } else if (image_format == ExportImageFormat::Original &&
+                   (fmt == DetectedImageFormat::Jpeg || fmt == DetectedImageFormat::Png)) {
+            int w = 0, h = 0, channels = 0;
+            if (!stbi_info_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &channels) ||
+                w <= 0 || h <= 0) {
+                throw ComicExportError("Page " + std::to_string(page_num) + " is not a valid image.");
+            }
+            encoded = raw;
+            ext = (fmt == DetectedImageFormat::Jpeg) ? "jpg" : "png";
+        } else if (image_format == ExportImageFormat::Png &&
+                   fmt == DetectedImageFormat::Png && !smart_ssim_export) {
+            int w = 0, h = 0, channels = 0;
+            if (!stbi_info_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &channels) ||
+                w <= 0 || h <= 0) {
+                throw ComicExportError("Page " + std::to_string(page_num) + " is not a valid PNG image.");
+            }
+            encoded = raw;
+            ext = "png";
         } else {
             int w = 0, h = 0, channels = 0;
             StbiBuffer decoded(stbi_load_from_memory(
@@ -1537,30 +1575,17 @@ std::vector<uint8_t> build_cbz_bytes(
             }
 
             if (image_format == ExportImageFormat::Original) {
-                if (fmt == DetectedImageFormat::Jpeg) {
-                    encoded = raw;
-                    ext = "jpg";
-                } else if (fmt == DetectedImageFormat::Png) {
-                    encoded = raw;
-                    ext = "png";
-                } else {
-                    const auto rgb = flatten_pixels_to_rgb(decoded.get(), w, h, channels);
-                    encoded = encode_rgb_png(rgb.data(), w, h, smart_ssim_export);
-                    ext = "png";
-                }
+                const auto rgb = flatten_pixels_to_rgb(decoded.get(), w, h, channels);
+                encoded = encode_rgb_png(rgb.data(), w, h, smart_ssim_export);
+                ext = "png";
             } else if (image_format == ExportImageFormat::Jpg) {
                 const auto rgb = flatten_pixels_to_rgb(decoded.get(), w, h, channels);
                 encoded = encode_rgb_jpg(rgb.data(), w, h, jpeg_quality, smart_ssim_export);
                 ext = "jpg";
             } else {  // ExportImageFormat::Png
-                if (fmt == DetectedImageFormat::Png && !smart_ssim_export) {
-                    encoded = raw;
-                    ext = "png";
-                } else {
-                    const auto rgb = flatten_pixels_to_rgb(decoded.get(), w, h, channels);
-                    encoded = encode_rgb_png(rgb.data(), w, h, smart_ssim_export);
-                    ext = "png";
-                }
+                const auto rgb = flatten_pixels_to_rgb(decoded.get(), w, h, channels);
+                encoded = encode_rgb_png(rgb.data(), w, h, smart_ssim_export);
+                ext = "png";
             }
         }
 

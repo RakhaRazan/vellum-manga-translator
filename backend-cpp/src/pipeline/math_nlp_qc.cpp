@@ -66,8 +66,19 @@ int levenshteinBounded(
         return max_dist + 1;
     }
 
-    std::vector<int> prev(nb + 1);
-    std::vector<int> cur(nb + 1);
+    constexpr size_t kStackCap = 128;
+    int stack_prev[kStackCap];
+    int stack_cur[kStackCap];
+    std::vector<int> heap_prev;
+    std::vector<int> heap_cur;
+    int* prev = stack_prev;
+    int* cur = stack_cur;
+    if (nb + 1 > kStackCap) {
+        heap_prev.resize(nb + 1);
+        heap_cur.resize(nb + 1);
+        prev = heap_prev.data();
+        cur = heap_cur.data();
+    }
     for (size_t j = 0; j <= nb; ++j) prev[j] = static_cast<int>(j);
 
     for (size_t i = 1; i <= na; ++i) {
@@ -82,7 +93,7 @@ int levenshteinBounded(
         if (row_min > max_dist) {
             return max_dist + 1;
         }
-        prev.swap(cur);
+        std::swap(prev, cur);
     }
     return prev[nb];
 }
@@ -569,27 +580,24 @@ float computeLogitEntropyBits(const float* logits, size_t vocab_size) noexcept {
     }
     if (!std::isfinite(max_l)) return 0.0f;
 
+    // Single-pass Shannon entropy:
+    // H = (ln(Z) - (1/Z) * sum(e^d_i * d_i)) / ln(2)
     double sum_exp = 0.0;
+    double sum_d_exp = 0.0;
     for (size_t v = 0; v < vocab_size; ++v) {
         const float diff = logits[v] - max_l;
         if (diff > -25.0f) {
-            sum_exp += std::exp(static_cast<double>(diff));
+            const double d = static_cast<double>(diff);
+            const double e = std::exp(d);
+            sum_exp += e;
+            sum_d_exp += e * d;
         }
     }
     if (sum_exp <= 1e-12) return 0.0f;
 
-    const double inv_z = 1.0 / sum_exp;
-    double entropy = 0.0;
-    for (size_t v = 0; v < vocab_size; ++v) {
-        const float diff = logits[v] - max_l;
-        if (diff > -25.0f) {
-            const double p = std::exp(static_cast<double>(diff)) * inv_z;
-            if (p > 1e-12) {
-                entropy -= p * std::log2(p);
-            }
-        }
-    }
-    return static_cast<float>(entropy);
+    constexpr double kInvLn2 = 1.44269504088896340736;
+    const double entropy = (std::log(sum_exp) - (sum_d_exp / sum_exp)) * kInvLn2;
+    return static_cast<float>(entropy > 0.0 ? entropy : 0.0);
 }
 
 }  // namespace mangaflow::pipeline::math_nlp

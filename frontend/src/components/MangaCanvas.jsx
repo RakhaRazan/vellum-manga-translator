@@ -168,6 +168,27 @@ export function loadImageElement(src) {
   });
 }
 
+function loadDisposableImageElement(src) {
+  if (!src) return Promise.resolve(null);
+  const cached = IMAGE_ELEMENT_CACHE.get(src);
+  if (cached && cached.complete && cached.naturalWidth > 0) {
+    return Promise.resolve({ img: cached, owned: false });
+  }
+  return new Promise((resolve) => {
+    const img = new window.Image();
+    img.decoding = 'async';
+    if (!/^(data:|blob:)/i.test(src)) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => resolve({ img, owned: true });
+    img.onerror = () => {
+      releaseImageElement(img);
+      resolve(null);
+    };
+    img.src = src;
+  });
+}
+
 function useLoadedImage(src) {
   const [state, setState] = useState(() => {
     if (!src) return { src: null, img: null };
@@ -916,13 +937,16 @@ export async function compositePageToBlob(
   await ensurePageFontsLoaded(page, null, apiBaseUrl);
 
   let baseImg = preloadedImage;
+  let ownsBaseImg = false;
   if (!baseImg) {
     const preferredSrc =
       pickInpaintedSrc(page, apiBaseUrl) ||
       resolveImageSrc(page.originalUrl, apiBaseUrl);
     if (!preferredSrc) return null;
-    baseImg = await loadImageElement(preferredSrc);
-    if (!baseImg) return null;
+    const loaded = await loadDisposableImageElement(preferredSrc);
+    if (!loaded?.img) return null;
+    baseImg = loaded.img;
+    ownsBaseImg = Boolean(loaded.owned);
   }
 
   const { stage, width, height, isJpeg } = buildOffscreenExportStage(
@@ -953,6 +977,9 @@ export async function compositePageToBlob(
     canvas.height = 0;
     return blob;
   } finally {
+    if (ownsBaseImg) {
+      releaseImageElement(baseImg);
+    }
     stage.destroy();
   }
 }
@@ -1263,6 +1290,7 @@ function renderPageTextLayersForPsd(page, pageWidth, pageHeight) {
       });
 
       const fontStyleStr = String(style.fontStyle || '').toLowerCase();
+      const hasOutline = Boolean(style.stroke && (style.outerStrokeWidth || 0) > 0);
       results.push({
         name: `Text ${String(i + 1).padStart(2, '0')}`,
         x: cropX,
@@ -1550,6 +1578,61 @@ const MemoTextNode = React.memo(
       [block.id, registerNodeRef]
     );
 
+    // Precompute expanded local clip polygon once per geometry/polygon change (avoids per-frame Math.hypot in clipFunc)
+    const precomputedClipPoly = useMemo(() => {
+      const margin = 2.5;
+      const poly = Array.isArray(block?.room_polygon) && block.room_polygon.length >= 3
+        ? block.room_polygon
+        : null;
+      if (!poly) return null;
+      let signed2 = 0;
+      for (let i = 0; i < poly.length; i += 1) {
+        const [x1, y1] = poly[i];
+        const [x2, y2] = poly[(i + 1) % poly.length];
+        signed2 += Number(x1) * Number(y2) - Number(x2) * Number(y1);
+      }
+      const polyArea = Math.abs(signed2) * 0.5;
+      const boxArea = Math.max(1, geom.width * geom.height);
+      if (polyArea < 0.20 * boxArea) return null;
+
+      let cx = 0;
+      let cy = 0;
+      for (let i = 0; i < poly.length; i += 1) {
+        cx += Number(poly[i][0]) - geom.x;
+        cy += Number(poly[i][1]) - geom.y;
+      }
+      cx /= poly.length;
+      cy /= poly.length;
+      const pts = new Float32Array(poly.length * 2);
+      for (let i = 0; i < poly.length; i += 1) {
+        const lx = Number(poly[i][0]) - geom.x;
+        const ly = Number(poly[i][1]) - geom.y;
+        const dx = lx - cx;
+        const dy = ly - cy;
+        const len = Math.hypot(dx, dy) || 1;
+        pts[i * 2] = lx + (dx / len) * margin;
+        pts[i * 2 + 1] = ly + (dy / len) * margin;
+      }
+      return pts;
+    }, [block?.room_polygon, geom.x, geom.y, geom.width, geom.height]);
+
+    const clipGroupFunc = useCallback(
+      (ctx) => {
+        const margin = 2.5;
+        ctx.beginPath();
+        if (precomputedClipPoly && precomputedClipPoly.length >= 6) {
+          ctx.moveTo(precomputedClipPoly[0], precomputedClipPoly[1]);
+          for (let i = 2; i < precomputedClipPoly.length; i += 2) {
+            ctx.lineTo(precomputedClipPoly[i], precomputedClipPoly[i + 1]);
+          }
+          ctx.closePath();
+        } else {
+          ctx.rect(-margin, -margin, geom.width + margin * 2, geom.height + margin * 2);
+        }
+      },
+      [precomputedClipPoly, geom.width, geom.height]
+    );
+
     return (
       <KonvaGroup
         ref={handleRef}
@@ -1595,49 +1678,7 @@ const MemoTextNode = React.memo(
           ref={paintGroupRef}
           opacity={groupAlpha}
           listening={false}
-          clipFunc={(ctx) => {
-            const margin = 2.5;
-            const poly = Array.isArray(block?.room_polygon) && block.room_polygon.length >= 3
-              ? block.room_polygon
-              : null;
-            ctx.beginPath();
-            let usePolyClip = false;
-            if (poly) {
-              let signed2 = 0;
-              for (let i = 0; i < poly.length; i += 1) {
-                const [x1, y1] = poly[i];
-                const [x2, y2] = poly[(i + 1) % poly.length];
-                signed2 += Number(x1) * Number(y2) - Number(x2) * Number(y1);
-              }
-              const polyArea = Math.abs(signed2) * 0.5;
-              const boxArea = Math.max(1, geom.width * geom.height);
-              usePolyClip = polyArea >= 0.20 * boxArea;
-            }
-            if (usePolyClip) {
-              let cx = 0;
-              let cy = 0;
-              for (let i = 0; i < poly.length; i += 1) {
-                cx += Number(poly[i][0]) - geom.x;
-                cy += Number(poly[i][1]) - geom.y;
-              }
-              cx /= poly.length;
-              cy /= poly.length;
-              for (let i = 0; i < poly.length; i += 1) {
-                const lx = Number(poly[i][0]) - geom.x;
-                const ly = Number(poly[i][1]) - geom.y;
-                const dx = lx - cx;
-                const dy = ly - cy;
-                const len = Math.hypot(dx, dy) || 1;
-                const ex = lx + (dx / len) * margin;
-                const ey = ly + (dy / len) * margin;
-                if (i === 0) ctx.moveTo(ex, ey);
-                else ctx.lineTo(ex, ey);
-              }
-              ctx.closePath();
-            } else {
-              ctx.rect(-margin, -margin, geom.width + margin * 2, geom.height + margin * 2);
-            }
-          }}
+          clipFunc={clipGroupFunc}
         >
           {isCurvedPath && curvedPathData ? (
             <>

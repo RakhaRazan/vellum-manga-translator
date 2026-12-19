@@ -394,41 +394,50 @@ inline std::string url_decode_component(std::string_view input) {
     return out;
 }
 
+inline bool is_blank_ascii(std::string_view sv) noexcept {
+    for (unsigned char c : sv) {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '\v' && c != '\f') {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline std::string base64_encode(const uint8_t* data, size_t len) {
     static constexpr char kAlphabet[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((len + 2) / 3) * 4);
+    const size_t out_len = ((len + 2) / 3) * 4;
+    std::string out(out_len, '=');
+    char* dst = out.data();
     size_t i = 0;
     while (i + 3 <= len) {
         const uint32_t n = (static_cast<uint32_t>(data[i]) << 16) |
                            (static_cast<uint32_t>(data[i + 1]) << 8) |
                            static_cast<uint32_t>(data[i + 2]);
-        out.push_back(kAlphabet[(n >> 18) & 0x3F]);
-        out.push_back(kAlphabet[(n >> 12) & 0x3F]);
-        out.push_back(kAlphabet[(n >> 6) & 0x3F]);
-        out.push_back(kAlphabet[n & 0x3F]);
+        dst[0] = kAlphabet[(n >> 18) & 0x3F];
+        dst[1] = kAlphabet[(n >> 12) & 0x3F];
+        dst[2] = kAlphabet[(n >> 6) & 0x3F];
+        dst[3] = kAlphabet[n & 0x3F];
+        dst += 4;
         i += 3;
     }
     const size_t rem = len - i;
     if (rem == 1) {
         const uint32_t n = static_cast<uint32_t>(data[i]) << 16;
-        out.push_back(kAlphabet[(n >> 18) & 0x3F]);
-        out.push_back(kAlphabet[(n >> 12) & 0x3F]);
-        out.push_back('=');
-        out.push_back('=');
+        dst[0] = kAlphabet[(n >> 18) & 0x3F];
+        dst[1] = kAlphabet[(n >> 12) & 0x3F];
     } else if (rem == 2) {
         const uint32_t n = (static_cast<uint32_t>(data[i]) << 16) |
                            (static_cast<uint32_t>(data[i + 1]) << 8);
-        out.push_back(kAlphabet[(n >> 18) & 0x3F]);
-        out.push_back(kAlphabet[(n >> 12) & 0x3F]);
-        out.push_back(kAlphabet[(n >> 6) & 0x3F]);
-        out.push_back('=');
+        dst[0] = kAlphabet[(n >> 18) & 0x3F];
+        dst[1] = kAlphabet[(n >> 12) & 0x3F];
+        dst[2] = kAlphabet[(n >> 6) & 0x3F];
     }
     return out;
 }
 
 inline std::optional<std::vector<uint8_t>> base64_decode(std::string_view encoded) {
+    // -1 = invalid, -2 = ASCII whitespace, -3 = '=' padding
     static const std::array<int8_t, 256> kTable = []() {
         std::array<int8_t, 256> t{};
         t.fill(-1);
@@ -443,6 +452,13 @@ inline std::optional<std::vector<uint8_t>> base64_decode(std::string_view encode
         t[static_cast<size_t>('/')] = 63;
         t[static_cast<size_t>('-')] = 62;  // URL-safe tolerance
         t[static_cast<size_t>('_')] = 63;
+        t[static_cast<size_t>(' ')] = -2;
+        t[static_cast<size_t>('\t')] = -2;
+        t[static_cast<size_t>('\r')] = -2;
+        t[static_cast<size_t>('\n')] = -2;
+        t[static_cast<size_t>('\v')] = -2;
+        t[static_cast<size_t>('\f')] = -2;
+        t[static_cast<size_t>('=')] = -3;
         return t;
     }();
 
@@ -452,14 +468,10 @@ inline std::optional<std::vector<uint8_t>> base64_decode(std::string_view encode
     uint32_t accum = 0;
     int bits = -8;
     for (unsigned char c : encoded) {
-        if (std::isspace(c)) {
-            continue;
-        }
-        if (c == '=') {
-            break;
-        }
         const int8_t val = kTable[c];
         if (val < 0) {
+            if (val == -2) continue;
+            if (val == -3) break;
             return std::nullopt;
         }
         accum = (accum << 6) | static_cast<uint32_t>(val);

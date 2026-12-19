@@ -14,6 +14,19 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(VELLUM_ENABLE_AVX2 "Enable MSVC /arch:AVX2 in Release builds (Haswell+ x64 CPUs)" OFF)
+set(_VELLUM_MSVC_OPT_FLAGS
+    $<$<CONFIG:Release>:/O2>
+    $<$<CONFIG:Release>:/Ob3>
+    $<$<CONFIG:Release>:/Zc:inline>
+    $<$<CONFIG:Release>:/GL>
+    $<$<CONFIG:Release>:/Gy>
+    $<$<CONFIG:Release>:/Gw>
+)
+if(VELLUM_ENABLE_AVX2)
+    list(APPEND _VELLUM_MSVC_OPT_FLAGS $<$<CONFIG:Release>:/arch:AVX2>)
+endif()
+
 if(NOT WIN32)
     message(FATAL_ERROR "Vellum currently targets Windows x64 (MSVC).")
 endif()
@@ -185,10 +198,7 @@ if(MSVC)
     target_compile_definitions(miniz_static PRIVATE _CRT_SECURE_NO_WARNINGS)
     target_compile_options(miniz_static PRIVATE
         /W0
-        $<$<CONFIG:Release>:/O2>
-        $<$<CONFIG:Release>:/GL>
-        $<$<CONFIG:Release>:/Gy>
-        $<$<CONFIG:Release>:/Gw>
+        ${_VELLUM_MSVC_OPT_FLAGS}
     )
     set_target_properties(miniz_static PROPERTIES
         STATIC_LIBRARY_OPTIONS "$<$<CONFIG:Release>:/LTCG>"
@@ -306,10 +316,7 @@ if(MSVC)
         /permissive-
         /EHsc
         /MP
-        $<$<CONFIG:Release>:/O2>
-        $<$<CONFIG:Release>:/GL>
-        $<$<CONFIG:Release>:/Gy>
-        $<$<CONFIG:Release>:/Gw>
+        ${_VELLUM_MSVC_OPT_FLAGS}
     )
     target_link_options(VellumCore PRIVATE
         $<$<CONFIG:Release>:/LTCG>
@@ -451,10 +458,7 @@ if(MSVC)
         /permissive-
         /EHsc
         /MP
-        $<$<CONFIG:Release>:/O2>
-        $<$<CONFIG:Release>:/GL>
-        $<$<CONFIG:Release>:/Gy>
-        $<$<CONFIG:Release>:/Gw>
+        ${_VELLUM_MSVC_OPT_FLAGS}
     )
     target_link_options(vellum_det_bench PRIVATE
         $<$<CONFIG:Release>:/LTCG>
@@ -491,10 +495,7 @@ if(MSVC)
         /utf-8
         /permissive-
         /EHsc
-        $<$<CONFIG:Release>:/O2>
-        $<$<CONFIG:Release>:/GL>
-        $<$<CONFIG:Release>:/Gy>
-        $<$<CONFIG:Release>:/Gw>
+        ${_VELLUM_MSVC_OPT_FLAGS}
     )
     target_link_options(test_psd_writer PRIVATE
         $<$<CONFIG:Release>:/LTCG>
@@ -551,7 +552,13 @@ if(MSVC)
         /permissive-
         /EHsc
         /MP
-        $<$<CONFIG:Release>:/O2>
+        ${_VELLUM_MSVC_OPT_FLAGS}
+    )
+    target_link_options(test_v25_audit PRIVATE
+        $<$<CONFIG:Release>:/LTCG>
+        $<$<CONFIG:Release>:/INCREMENTAL:NO>
+        $<$<CONFIG:Release>:/OPT:REF>
+        $<$<CONFIG:Release>:/OPT:ICF>
     )
 endif()
 

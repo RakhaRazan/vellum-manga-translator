@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -206,7 +207,7 @@ private:
     std::optional<OrtSessionHandle> manga_dec_session_;
     std::vector<std::string> manga_vocab_;
     bool manga_force_cpu_ = false;
-    mutable std::mutex manga_fallback_mutex_;
+    mutable std::shared_mutex manga_fallback_mutex_;
 
     // Lazy Baberu OCR state (CPU AVX2)
     std::optional<OrtSessionHandle> baberu_vis_session_;
