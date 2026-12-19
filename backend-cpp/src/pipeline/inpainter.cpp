@@ -133,25 +133,33 @@ std::vector<uint8_t> dilate_mask_rect(
         }
     }
 
-    // Vertical pass with sliding active count
+    // Vertical pass with row-major sliding active counts (cache-friendly)
     std::vector<uint8_t> out(total, 0);
-    for (int x = 0; x < width; ++x) {
-        int active = 0;
-        for (int y = 0; y <= std::min(radius, height - 1); ++y) {
-            if (horiz[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] > 0) {
-                ++active;
+    std::vector<int> col_active(static_cast<size_t>(width), 0);
+    const int init_max_y = std::min(radius, height - 1);
+    for (int y = 0; y <= init_max_y; ++y) {
+        const uint8_t* hrow = horiz.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+        for (int x = 0; x < width; ++x) {
+            if (hrow[x] > 0) ++col_active[static_cast<size_t>(x)];
+        }
+    }
+    for (int y = 0; y < height; ++y) {
+        uint8_t* orow = out.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+        for (int x = 0; x < width; ++x) {
+            orow[x] = (col_active[static_cast<size_t>(x)] > 0) ? 255 : 0;
+        }
+        const int leave = y - radius;
+        if (leave >= 0) {
+            const uint8_t* lrow = horiz.data() + static_cast<size_t>(leave) * static_cast<size_t>(width);
+            for (int x = 0; x < width; ++x) {
+                if (lrow[x] > 0) --col_active[static_cast<size_t>(x)];
             }
         }
-        for (int y = 0; y < height; ++y) {
-            out[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] =
-                (active > 0) ? 255 : 0;
-            const int leave = y - radius;
-            const int enter = y + radius + 1;
-            if (leave >= 0 && horiz[static_cast<size_t>(leave) * static_cast<size_t>(width) + static_cast<size_t>(x)] > 0) {
-                --active;
-            }
-            if (enter < height && horiz[static_cast<size_t>(enter) * static_cast<size_t>(width) + static_cast<size_t>(x)] > 0) {
-                ++active;
+        const int enter = y + radius + 1;
+        if (enter < height) {
+            const uint8_t* erow = horiz.data() + static_cast<size_t>(enter) * static_cast<size_t>(width);
+            for (int x = 0; x < width; ++x) {
+                if (erow[x] > 0) ++col_active[static_cast<size_t>(x)];
             }
         }
     }
@@ -257,6 +265,26 @@ void telea_inpaint_crop(
     const int rad_i = std::max(1, static_cast<int>(std::ceil(radius)));
     const float rad_sq = radius * radius;
 
+    struct TeleaDiskOffset {
+        int dx;
+        int dy;
+        float rx;
+        float ry;
+        float inv_d;
+        float inv_d2;
+    };
+    std::vector<TeleaDiskOffset> telea_offsets;
+    telea_offsets.reserve(static_cast<size_t>((2 * rad_i + 1) * (2 * rad_i + 1)));
+    for (int dy = -rad_i; dy <= rad_i; ++dy) {
+        for (int dx = -rad_i; dx <= rad_i; ++dx) {
+            const float rx = static_cast<float>(-dx);
+            const float ry = static_cast<float>(-dy);
+            const float d2 = rx * rx + ry * ry;
+            if (d2 <= 0.0f || d2 > rad_sq) continue;
+            telea_offsets.push_back(TeleaDiskOffset{dx, dy, rx, ry, 1.0f / std::sqrt(d2), 1.0f / d2});
+        }
+    }
+
     std::vector<uint8_t> state(total, kTeleaKnown);
     std::vector<float> dist(total, 0.0f);
     std::vector<float> img_f(total * 3ULL, 0.0f);
@@ -336,63 +364,55 @@ void telea_inpaint_crop(
         double num[3] = {0.0, 0.0, 0.0};
         double w_sum = 0.0;
 
-        const int py0 = std::max(0, qy - rad_i);
-        const int py1 = std::min(h - 1, qy + rad_i);
-        const int px0 = std::max(0, qx - rad_i);
-        const int px1 = std::min(w - 1, qx + rad_i);
+        for (const auto& off : telea_offsets) {
+            const int px = qx + off.dx;
+            const int py = qy + off.dy;
+            if (px < 0 || px >= w || py < 0 || py >= h) continue;
+            const size_t pidx = static_cast<size_t>(py) * static_cast<size_t>(w) + static_cast<size_t>(px);
+            if (state[pidx] != kTeleaKnown) continue;
+            if (!exclude_mask.empty() && exclude_mask[pidx] > 0) continue;
 
-        for (int py = py0; py <= py1; ++py) {
-            const float ry = static_cast<float>(qy - py);
-            const size_t prow = static_cast<size_t>(py) * static_cast<size_t>(w);
-            for (int px = px0; px <= px1; ++px) {
-                const float rx = static_cast<float>(qx - px);
-                const float d2 = rx * rx + ry * ry;
-                if (d2 <= 0.0f || d2 > rad_sq) continue;
-                const size_t pidx = prow + static_cast<size_t>(px);
-                if (state[pidx] != kTeleaKnown) continue;
-                if (!exclude_mask.empty() && exclude_mask[pidx] > 0) continue;
+            const float rx = off.rx;
+            const float ry = off.ry;
+            float w_dir = std::fabs(rx * grad_tx + ry * grad_ty) * off.inv_d;
+            if (w_dir < 1.0e-6f) w_dir = 1.0e-6f;
+            const float w_dst = off.inv_d2;
+            const float w_lev = 1.0f / (1.0f + std::fabs(tq - dist[pidx]));
+            const double wt = static_cast<double>(w_dir) * static_cast<double>(w_dst) * static_cast<double>(w_lev);
 
-                const float d = std::sqrt(d2);
-                float w_dir = std::fabs(rx * grad_tx + ry * grad_ty) / d;
-                if (w_dir < 1.0e-6f) w_dir = 1.0e-6f;
-                const float w_dst = 1.0f / d2;
-                const float w_lev = 1.0f / (1.0f + std::fabs(tq - dist[pidx]));
-                const double wt = static_cast<double>(w_dir) * static_cast<double>(w_dst) * static_cast<double>(w_lev);
+            // First-order Taylor gradient extrapolation from known neighbors of p
+            const bool pl = (px > 0 && state[pidx - 1] == kTeleaKnown &&
+                             (exclude_mask.empty() || exclude_mask[pidx - 1] == 0));
+            const bool pr = (px + 1 < w && state[pidx + 1] == kTeleaKnown &&
+                             (exclude_mask.empty() || exclude_mask[pidx + 1] == 0));
+            const bool pu = (py > 0 && state[pidx - static_cast<size_t>(w)] == kTeleaKnown &&
+                             (exclude_mask.empty() || exclude_mask[pidx - static_cast<size_t>(w)] == 0));
+            const bool pd = (py + 1 < h && state[pidx + static_cast<size_t>(w)] == kTeleaKnown &&
+                             (exclude_mask.empty() || exclude_mask[pidx + static_cast<size_t>(w)] == 0));
 
-                // First-order Taylor gradient extrapolation from known neighbors of p
-                const bool pl = (px > 0 && state[pidx - 1] == kTeleaKnown &&
-                                 (exclude_mask.empty() || exclude_mask[pidx - 1] == 0));
-                const bool pr = (px + 1 < w && state[pidx + 1] == kTeleaKnown &&
-                                 (exclude_mask.empty() || exclude_mask[pidx + 1] == 0));
-                const bool pu = (py > 0 && state[pidx - static_cast<size_t>(w)] == kTeleaKnown &&
-                                 (exclude_mask.empty() || exclude_mask[pidx - static_cast<size_t>(w)] == 0));
-                const bool pd = (py + 1 < h && state[pidx + static_cast<size_t>(w)] == kTeleaKnown &&
-                                 (exclude_mask.empty() || exclude_mask[pidx + static_cast<size_t>(w)] == 0));
-
-                for (int c = 0; c < 3; ++c) {
-                    const float ip = img_f[pidx * 3 + c];
-                    float gx_i = 0.0f;
-                    float gy_i = 0.0f;
-                    if (pl && pr) {
-                        gx_i = 0.5f * (img_f[(pidx + 1) * 3 + c] - img_f[(pidx - 1) * 3 + c]);
-                    } else if (pr) {
-                        gx_i = img_f[(pidx + 1) * 3 + c] - ip;
-                    } else if (pl) {
-                        gx_i = ip - img_f[(pidx - 1) * 3 + c];
-                    }
-                    if (pu && pd) {
-                        gy_i = 0.5f * (img_f[(pidx + static_cast<size_t>(w)) * 3 + c] -
-                                       img_f[(pidx - static_cast<size_t>(w)) * 3 + c]);
-                    } else if (pd) {
-                        gy_i = img_f[(pidx + static_cast<size_t>(w)) * 3 + c] - ip;
-                    } else if (pu) {
-                        gy_i = ip - img_f[(pidx - static_cast<size_t>(w)) * 3 + c];
-                    }
-                    const float est = clampf(ip + gx_i * rx + gy_i * ry, 0.0f, 255.0f);
-                    num[c] += wt * static_cast<double>(est);
+            for (int c = 0; c < 3; ++c) {
+                const float ip = img_f[pidx * 3 + c];
+                float gx_i = 0.0f;
+                float gy_i = 0.0f;
+                if (pl && pr) {
+                    gx_i = 0.5f * (img_f[(pidx + 1) * 3 + c] - img_f[(pidx - 1) * 3 + c]);
+                } else if (pr) {
+                    gx_i = img_f[(pidx + 1) * 3 + c] - ip;
+                } else if (pl) {
+                    gx_i = ip - img_f[(pidx - 1) * 3 + c];
                 }
-                w_sum += wt;
+                if (pu && pd) {
+                    gy_i = 0.5f * (img_f[(pidx + static_cast<size_t>(w)) * 3 + c] -
+                                   img_f[(pidx - static_cast<size_t>(w)) * 3 + c]);
+                } else if (pd) {
+                    gy_i = img_f[(pidx + static_cast<size_t>(w)) * 3 + c] - ip;
+                } else if (pu) {
+                    gy_i = ip - img_f[(pidx - static_cast<size_t>(w)) * 3 + c];
+                }
+                const float est = clampf(ip + gx_i * rx + gy_i * ry, 0.0f, 255.0f);
+                num[c] += wt * static_cast<double>(est);
             }
+            w_sum += wt;
         }
 
         if (w_sum > 1.0e-12) {
@@ -442,67 +462,89 @@ void telea_inpaint_crop(
 // Separable 1D Gaussian Residual Diffusion (sigma = 24.0 px)
 // -----------------------------------------------------------------------------
 
-void separable_gaussian_blur_f32(
-    const std::vector<float>& src,
-    std::vector<float>& dst,
+// O(1)/pixel 3-pass sliding-window box blur approximating a Gaussian of std-dev `sigma`
+// (Kovesi/Wells box-blur theorem: 3 passes of box width w_i match Gaussian variance sigma^2).
+void box_blur_1d_hv_f32(
+    std::vector<float>& buf,
+    std::vector<float>& tmp,
+    std::vector<double>& col_sum,
+    int w,
+    int h,
+    int radius) {
+    if (radius <= 0 || w <= 0 || h <= 0) return;
+    const double inv_win = 1.0 / static_cast<double>(2 * radius + 1);
+
+    // Horizontal pass (clamp-to-edge, O(1) per pixel)
+    for (int y = 0; y < h; ++y) {
+        const float* srow = buf.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+        float* trow = tmp.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+        double acc = static_cast<double>(srow[0]) * static_cast<double>(radius + 1);
+        for (int d = 1; d <= radius; ++d) {
+            acc += static_cast<double>(srow[(d < w) ? d : (w - 1)]);
+        }
+        trow[0] = static_cast<float>(acc * inv_win);
+        for (int x = 1; x < w; ++x) {
+            const int xl = (x - radius - 1 < 0) ? 0 : (x - radius - 1);
+            const int xr = (x + radius >= w) ? (w - 1) : (x + radius);
+            acc += static_cast<double>(srow[xr]) - static_cast<double>(srow[xl]);
+            trow[x] = static_cast<float>(acc * inv_win);
+        }
+    }
+
+    // Vertical pass (row-major sequential access, O(1) per pixel)
+    col_sum.assign(static_cast<size_t>(w), 0.0);
+    const float* row0 = tmp.data();
+    for (int x = 0; x < w; ++x) {
+        col_sum[static_cast<size_t>(x)] = static_cast<double>(row0[x]) * static_cast<double>(radius + 1);
+    }
+    for (int d = 1; d <= radius; ++d) {
+        const float* r = tmp.data() + static_cast<size_t>((d < h) ? d : (h - 1)) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            col_sum[static_cast<size_t>(x)] += static_cast<double>(r[x]);
+        }
+    }
+    for (int y = 0; y < h; ++y) {
+        float* drow = buf.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            drow[x] = static_cast<float>(col_sum[static_cast<size_t>(x)] * inv_win);
+        }
+        if (y + 1 < h) {
+            const int yu = (y - radius < 0) ? 0 : (y - radius);
+            const int yd = (y + radius + 1 >= h) ? (h - 1) : (y + radius + 1);
+            const float* urow = tmp.data() + static_cast<size_t>(yu) * static_cast<size_t>(w);
+            const float* lrow = tmp.data() + static_cast<size_t>(yd) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                col_sum[static_cast<size_t>(x)] += static_cast<double>(lrow[x]) - static_cast<double>(urow[x]);
+            }
+        }
+    }
+}
+
+void separable_gaussian_blur_f32_inplace(
+    std::vector<float>& buf,
+    std::vector<float>& tmp,
+    std::vector<double>& col_sum,
     int w,
     int h,
     float sigma) {
-    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
-    dst.assign(total, 0.0f);
-    if (w <= 0 || h <= 0 || sigma <= 0.0f) {
-        dst = src;
-        return;
-    }
+    if (w <= 0 || h <= 0 || sigma <= 0.0f) return;
+    constexpr int kPasses = 3;
+    const double w_ideal = std::sqrt((12.0 * static_cast<double>(sigma) * static_cast<double>(sigma) / kPasses) + 1.0);
+    int wl = static_cast<int>(std::floor(w_ideal));
+    if ((wl & 1) == 0) --wl;
+    wl = std::max(1, wl);
+    const int wu = wl + 2;
+    const double m_ideal =
+        (12.0 * static_cast<double>(sigma) * static_cast<double>(sigma) -
+         kPasses * wl * wl - 4.0 * kPasses * wl - 3.0 * kPasses) /
+        (-4.0 * wl - 4.0);
+    const int m = std::clamp(static_cast<int>(std::lround(m_ideal)), 0, kPasses);
+    const int rl = (wl - 1) / 2;
+    const int ru = (wu - 1) / 2;
 
-    const int radius = std::max(1, static_cast<int>(std::ceil(3.0 * static_cast<double>(sigma))));
-    std::vector<float> kernel(static_cast<size_t>(radius + 1), 0.0f);
-    const double inv_2sig2 = 1.0 / (2.0 * static_cast<double>(sigma) * static_cast<double>(sigma));
-    double ksum = 1.0;
-    kernel[0] = 1.0f;
-    for (int d = 1; d <= radius; ++d) {
-        const double val = std::exp(-static_cast<double>(d * d) * inv_2sig2);
-        kernel[static_cast<size_t>(d)] = static_cast<float>(val);
-        ksum += 2.0 * val;
-    }
-    const float inv_ksum = static_cast<float>(1.0 / ksum);
-    for (float& kv : kernel) kv *= inv_ksum;
-
-    std::vector<float> tmp(total, 0.0f);
-
-    // Horizontal pass (clamp-to-edge)
-    for (int y = 0; y < h; ++y) {
-        const float* srow = src.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
-        float* trow = tmp.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
-        for (int x = 0; x < w; ++x) {
-            float acc = srow[x] * kernel[0];
-            for (int d = 1; d <= radius; ++d) {
-                const int xl = (x - d < 0) ? 0 : (x - d);
-                const int xr = (x + d >= w) ? (w - 1) : (x + d);
-                acc += (srow[xl] + srow[xr]) * kernel[static_cast<size_t>(d)];
-            }
-            trow[x] = acc;
-        }
-    }
-
-    // Vertical pass (clamp-to-edge)
-    for (int y = 0; y < h; ++y) {
-        float* drow = dst.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
-        const float* crow = tmp.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
-        const float k0 = kernel[0];
-        for (int x = 0; x < w; ++x) {
-            drow[x] = crow[x] * k0;
-        }
-        for (int d = 1; d <= radius; ++d) {
-            const int yu = (y - d < 0) ? 0 : (y - d);
-            const int yd = (y + d >= h) ? (h - 1) : (y + d);
-            const float* urow = tmp.data() + static_cast<size_t>(yu) * static_cast<size_t>(w);
-            const float* lrow = tmp.data() + static_cast<size_t>(yd) * static_cast<size_t>(w);
-            const float kd = kernel[static_cast<size_t>(d)];
-            for (int x = 0; x < w; ++x) {
-                drow[x] += (urow[x] + lrow[x]) * kd;
-            }
-        }
+    tmp.resize(buf.size());
+    for (int p = 0; p < kPasses; ++p) {
+        box_blur_1d_hv_f32(buf, tmp, col_sum, w, h, (p < m) ? rl : ru);
     }
 }
 
@@ -665,29 +707,28 @@ bool apply_tone_match(
         }
     }
 
-    // Diffuse residuals across the hole via separable 1D Gaussian blur (sigma = 24.0 px)
+    // Diffuse residuals across the hole via O(1)/pixel 3-pass Gaussian box blur (sigma = 24.0 px)
+    // operating in-place with a single reused scratch buffer.
     static constexpr float kToneMatchSigma = 24.0f;
-    std::vector<float> blur_w;
-    std::vector<float> blur_rr;
-    std::vector<float> blur_rg;
-    std::vector<float> blur_rb;
-    separable_gaussian_blur_f32(weight_map, blur_w, w, h, kToneMatchSigma);
-    separable_gaussian_blur_f32(res_r, blur_rr, w, h, kToneMatchSigma);
-    separable_gaussian_blur_f32(res_g, blur_rg, w, h, kToneMatchSigma);
-    separable_gaussian_blur_f32(res_b, blur_rb, w, h, kToneMatchSigma);
+    std::vector<float> blur_tmp;
+    std::vector<double> blur_col_sum;
+    separable_gaussian_blur_f32_inplace(weight_map, blur_tmp, blur_col_sum, w, h, kToneMatchSigma);
+    separable_gaussian_blur_f32_inplace(res_r, blur_tmp, blur_col_sum, w, h, kToneMatchSigma);
+    separable_gaussian_blur_f32_inplace(res_g, blur_tmp, blur_col_sum, w, h, kToneMatchSigma);
+    separable_gaussian_blur_f32_inplace(res_b, blur_tmp, blur_col_sum, w, h, kToneMatchSigma);
 
     for (size_t i = 0; i < total; ++i) {
         if (mask[i] == 0) continue;
         float out_r = aff_r[i];
         float out_g = aff_g[i];
         float out_b = aff_b[i];
-        if (blur_w[i] > 1.0e-3f) {
-            const float inv_w = 1.0f / blur_w[i];
-            out_r += blur_rr[i] * inv_w;
-            out_g += blur_rg[i] * inv_w;
-            out_b += blur_rb[i] * inv_w;
+        if (weight_map[i] > 1.0e-3f) {
+            const float inv_w = 1.0f / weight_map[i];
+            out_r += res_r[i] * inv_w;
+            out_g += res_g[i] * inv_w;
+            out_b += res_b[i] * inv_w;
         }
-        pred_rgb[i * 3 + 0] = static_cast<uint8_t>(clampi(static_cast<int>(std::lround(clampf(out_r, 0.0f, 1.0f) * 255.0f)), 0, 255));
+        pred_rgb[i * 3 + 0] = static_cast<uint8_t>(clampi(static_cast<int>(clampf(out_r, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255));
         pred_rgb[i * 3 + 1] = static_cast<uint8_t>(clampi(static_cast<int>(std::lround(clampf(out_g, 0.0f, 1.0f) * 255.0f)), 0, 255));
         pred_rgb[i * 3 + 2] = static_cast<uint8_t>(clampi(static_cast<int>(std::lround(clampf(out_b, 0.0f, 1.0f) * 255.0f)), 0, 255));
     }
@@ -1242,7 +1283,11 @@ std::vector<uint8_t> LamaInpainter::run_aot_tile_512(
         const char* in_names[] = {"input"};
         const char* out_names[] = {"output"};
         const bool is_cuda = (handle.active_provider == "CUDAExecutionProvider");
-        Ort::RunOptions ro = make_shrink_run_options(true, is_cuda);
+        static std::atomic<uint64_t> s_aot_runs{0};
+        const bool do_shrink = should_shrink_arena_now(s_aot_runs, 4);
+        Ort::RunOptions ro = do_shrink
+            ? make_shrink_run_options(true, is_cuda)
+            : Ort::RunOptions{nullptr};
         return handle.session->Run(
             ro, in_names, &ort_in, 1, out_names, 1);
     };
@@ -1327,7 +1372,11 @@ std::vector<uint8_t> LamaInpainter::run_tile_512(
         const char* in_names[] = {"image", "mask"};
         const char* out_names[] = {"output"};
         const bool is_cuda = (handle.active_provider == "CUDAExecutionProvider");
-        Ort::RunOptions ro = make_shrink_run_options(true, is_cuda);
+        static std::atomic<uint64_t> s_lama_tile_runs{0};
+        const bool do_shrink = should_shrink_arena_now(s_lama_tile_runs, 4);
+        Ort::RunOptions ro = do_shrink
+            ? make_shrink_run_options(true, is_cuda)
+            : Ort::RunOptions{nullptr};
         return handle.session->Run(
             ro, in_names, inputs.data(), inputs.size(), out_names, 1);
     };
@@ -1455,7 +1504,10 @@ std::vector<std::vector<uint8_t>> LamaInpainter::run_tiles_512_batched(
                     mask_shape.data(), mask_shape.size()),
             };
             const bool is_cuda = (handle.active_provider == "CUDAExecutionProvider");
-            Ort::RunOptions ro = make_shrink_run_options(true, is_cuda);
+            const bool is_last_chunk = (start + b_cnt >= tile_rgbs.size());
+            Ort::RunOptions ro = is_last_chunk
+                ? make_shrink_run_options(true, is_cuda)
+                : Ort::RunOptions{nullptr};
             auto outputs = handle.session->Run(
                 ro, in_names, inputs.data(), inputs.size(), out_names, 1);
 
@@ -1678,12 +1730,13 @@ InpaintResult LamaInpainter::inpaint_rgb(
 
     const int eff_tile_size = clampi(options.tile_size, 256, 1024);
 
-    const std::vector<std::array<int, 4>> mask_boxes =
-        extract_bboxes_from_mask(binary_mask, width, height);
+    std::vector<std::array<int, 4>> mask_boxes;
+    const bool has_caller_bboxes = (options.bboxes.has_value() && !options.bboxes->empty());
+    if (!has_caller_bboxes) {
+        mask_boxes = extract_bboxes_from_mask(binary_mask, width, height);
+    }
     const std::vector<std::array<int, 4>>& roi_boxes =
-        (options.bboxes.has_value() && !options.bboxes->empty())
-            ? *options.bboxes
-            : mask_boxes;
+        has_caller_bboxes ? *options.bboxes : mask_boxes;
 
     std::vector<uint8_t> working_mask = (options.refine_mask && !roi_boxes.empty())
         ? refine_bubble_mask(rgb_data, binary_mask, roi_boxes, width, height, options.dilate_kernel_size)

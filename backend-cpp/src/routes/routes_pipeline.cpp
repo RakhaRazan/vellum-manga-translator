@@ -520,11 +520,6 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                 //   2) Multi-Cluster Waist-Cutting (split merged masks enclosing >= 2 distinct CTD clusters)
                 //   3) Unmatched Extreme-Balloon Rescue (NarrationBox / SpeechBubble / BorderlessDialogue)
                 //      with artistic SFX suppression (SfxIgnore overlap >= 0.45 or multi-angle stroke scatter).
-                const bool has_non_sfx = std::any_of(
-                    v2_res.detections.begin(), v2_res.detections.end(),
-                    [](const vellum::detector::BubbleDetection& d) {
-                        return d.class_id != vellum::detector::ClassId::SfxIgnore;
-                    });
                 const bool ctd_installed =
                     ctx.model_manager->resolve_detector_model("comic-text-detector", false).has_value();
                 // 0 (Off): standard YOLO11m-Seg only (no CTD fusion).
@@ -1460,6 +1455,28 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
 
         try {
             ctx.cancel_pending_unload();
+
+            // Reuse shared rgb_cache_lru (zero-copy shared_ptr) or decode outside inference_mutex
+            const std::string cache_key = AppContext::make_rgb_cache_key(
+                "page", upload.content.data(), upload.content.size());
+            std::shared_ptr<const std::vector<uint8_t>> cached_rgb;
+            int dec_w = 0, dec_h = 0;
+            bool has_decoded_rgb = ctx.get_cached_rgb_shared(cache_key, cached_rgb, dec_w, dec_h);
+            if (!has_decoded_rgb) {
+                int ch = 0;
+                stbi_uc* raw_rgb = stbi_load_from_memory(
+                    reinterpret_cast<const stbi_uc*>(upload.content.data()),
+                    static_cast<int>(upload.content.size()),
+                    &dec_w, &dec_h, &ch, 3);
+                if (raw_rgb && dec_w > 0 && dec_h > 0) {
+                    ctx.put_cached_rgb(cache_key, raw_rgb, dec_w, dec_h);
+                    stbi_image_free(raw_rgb);
+                    has_decoded_rgb = ctx.get_cached_rgb_shared(cache_key, cached_rgb, dec_w, dec_h);
+                } else if (raw_rgb) {
+                    stbi_image_free(raw_rgb);
+                }
+            }
+
             pipeline::OcrStageResult ocr_res;
             {
                 std::lock_guard<std::mutex> lock(ctx.inference_mutex);
@@ -1470,11 +1487,20 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                     if (ctx.inpainter) ctx.inpainter->unload();
                 }
                 const auto t_ocr0 = std::chrono::steady_clock::now();
-                ocr_res = ctx.ocr_engine->recognize_from_bytes(
-                    reinterpret_cast<const uint8_t*>(upload.content.data()),
-                    upload.content.size(),
-                    parsed_bubbles,
-                    opts);
+                if (has_decoded_rgb && cached_rgb && dec_w > 0 && dec_h > 0) {
+                    ocr_res = ctx.ocr_engine->recognize_rgb(
+                        cached_rgb->data(),
+                        dec_w,
+                        dec_h,
+                        parsed_bubbles,
+                        opts);
+                } else {
+                    ocr_res = ctx.ocr_engine->recognize_from_bytes(
+                        reinterpret_cast<const uint8_t*>(upload.content.data()),
+                        upload.content.size(),
+                        parsed_bubbles,
+                        opts);
+                }
                 const double ocr_run_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t_ocr0).count();
                 std::fprintf(stderr, "[STAGE-TIMING] stage=ocr load_ms=0.0 run_ms=%.1f\n", ocr_run_ms);

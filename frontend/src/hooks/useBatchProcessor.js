@@ -1143,7 +1143,7 @@ export function useBatchProcessor({
                           signal,
                           body: JSON.stringify({
                             pages: batchPayloadPages,
-                            source_lang: storeSnap.sourceLang || 'ja',
+                            source_lang: storeSnap.pipelineConfig?.sourceLang || 'ja',
                             keep_alive: true,
                           }),
                         });
@@ -1169,7 +1169,7 @@ export function useBatchProcessor({
                                   low_ocr_confidence: Boolean(hit.low_ocr_confidence),
                                 };
                               });
-                              useEditorStore.getState().updatePageData(pid, {
+                              useEditorStore.getState().updatePage(pid, {
                                 blocks: updatedBlocks,
                                 stageStatus: { ...(latestPg.stageStatus || {}), ocr: 'done' },
                               });
@@ -2211,6 +2211,8 @@ export function useBatchProcessor({
               activeUpscaleJobIdRef.current = jobId || null;
 
               let finalStatus = null;
+              let lastProgressLabel = null;
+              let lastTaskbarKey = null;
               while (jobId) {
                 await new Promise((r) => setTimeout(r, 350));
                 const st = await getUpscaleJobStatus(jobId, { apiBaseUrl });
@@ -2223,15 +2225,21 @@ export function useBatchProcessor({
                   st?.status === 'paused'
                     ? `Paused ${cur}/${tot}`
                     : `Upscaling ${cur}/${tot} · B&W: ${bw} · Color: ${col}`;
-                setQueueItems((prev) =>
-                  prev.map((q) => (q.id === item.id ? { ...q, progressText: label } : q))
-                );
-                if (tot > 0) {
+                if (label !== lastProgressLabel) {
+                  lastProgressLabel = label;
+                  setQueueItems((prev) =>
+                    prev.map((q) => (q.id === item.id ? { ...q, progressText: label } : q))
+                  );
+                }
+                const taskbarState = st?.status === 'paused' ? 'paused' : 'normal';
+                const taskbarKey = `${taskbarState}:${cur}/${tot}`;
+                if (tot > 0 && taskbarKey !== lastTaskbarKey) {
+                  lastTaskbarKey = taskbarKey;
                   fetch(`${apiBaseUrl}/api/system/taskbar-progress`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                      state: st?.status === 'paused' ? 'paused' : 'normal',
+                      state: taskbarState,
                       value: cur,
                       max: tot,
                     }),

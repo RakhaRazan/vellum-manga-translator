@@ -1382,16 +1382,25 @@ std::string OcrEngine::run_manga_ocr_single(const RgbImage& crop, float* out_ent
     };
 
     std::vector<Ort::Value> enc_outputs;
-    try {
-        enc_outputs = run_encoder(*manga_enc_session_);
-    } catch (const Ort::Exception&) {
-        std::lock_guard<std::mutex> lock(manga_fallback_mutex_);
-        if (manga_enc_session_->active_provider == "CPUExecutionProvider") {
-            throw;
+    bool need_cpu_fallback = false;
+    {
+        std::shared_lock<std::shared_mutex> rlock(manga_fallback_mutex_);
+        try {
+            enc_outputs = run_encoder(*manga_enc_session_);
+        } catch (const Ort::Exception&) {
+            if (manga_enc_session_->active_provider == "CPUExecutionProvider") {
+                throw;
+            }
+            need_cpu_fallback = true;
         }
-        const auto resolved = model_manager_.resolve_manga_ocr_models();
-        manga_enc_session_ = ModelManager::create_ort_session(
-            resolved->encoder_onnx, /*force_cpu=*/true, ocr_cpu_intra_threads_per_worker());
+    }
+    if (need_cpu_fallback) {
+        std::unique_lock<std::shared_mutex> wlock(manga_fallback_mutex_);
+        if (manga_enc_session_->active_provider != "CPUExecutionProvider") {
+            const auto resolved = model_manager_.resolve_manga_ocr_models();
+            manga_enc_session_ = ModelManager::create_ort_session(
+                resolved->encoder_onnx, /*force_cpu=*/true, ocr_cpu_intra_threads_per_worker());
+        }
         enc_outputs = run_encoder(*manga_enc_session_);
     }
 
@@ -1435,6 +1444,17 @@ std::string OcrEngine::run_manga_ocr_single(const RgbImage& crop, float* out_ent
     const size_t enc_dim = (enc_shape.size() >= 3) ? static_cast<size_t>(enc_shape[2]) : 768;
     const size_t enc_stride = enc_seq * enc_dim;
 
+    // Pre-replicate constant encoder_hidden_states once for batched beam decoding (avoids ~1.8 MB memcpy/step)
+    std::vector<float> enc_buf;
+    if (can_batch_beams) {
+        enc_buf.resize(kBeamWidth * enc_stride);
+        for (size_t b = 0; b < kBeamWidth; ++b) {
+            std::memcpy(enc_buf.data() + b * enc_stride, enc_hidden.data(), enc_stride * sizeof(float));
+        }
+    }
+    std::vector<int64_t> ids_buf;
+    ids_buf.reserve(kBeamWidth * kMaxTokens);
+
     for (size_t step = 0; step < kMaxTokens && !beams.empty(); ++step) {
         const size_t cur_b = beams.size();
         const size_t cur_seq = step + 1ULL;
@@ -1447,12 +1467,24 @@ std::string OcrEngine::run_manga_ocr_single(const RgbImage& crop, float* out_ent
             for (size_t v = 0; v < vocab_sz; ++v) {
                 if (last_logits[v] > max_l) max_l = last_logits[v];
             }
+            // Single-pass log_z + Shannon entropy: H = (ln(Z) - (1/Z)*sum(e^d * d)) / ln(2)
             double sum_exp = 0.0;
+            double sum_d_exp = 0.0;
             for (size_t v = 0; v < vocab_sz; ++v) {
-                sum_exp += std::exp(static_cast<double>(last_logits[v] - max_l));
+                const float diff = last_logits[v] - max_l;
+                if (diff > -25.0f) {
+                    const double d = static_cast<double>(diff);
+                    const double e = std::exp(d);
+                    sum_exp += e;
+                    sum_d_exp += e * d;
+                }
             }
-            const float log_z = max_l + static_cast<float>(std::log(std::max(1e-12, sum_exp)));
-            const float step_entropy = math_nlp::computeLogitEntropyBits(last_logits, vocab_sz);
+            const double safe_sum = std::max(1e-12, sum_exp);
+            const double ln_z = std::log(safe_sum);
+            const float log_z = max_l + static_cast<float>(ln_z);
+            constexpr double kInvLn2 = 1.44269504088896340736;
+            const double ent_d = (sum_exp > 1e-12) ? ((ln_z - (sum_d_exp / sum_exp)) * kInvLn2) : 0.0;
+            const float step_entropy = static_cast<float>(ent_d > 0.0 ? ent_d : 0.0);
 
             // Find top-kBeamWidth raw tokens
             std::array<std::pair<float, int64_t>, kBeamWidth> topk{};
@@ -1499,11 +1531,9 @@ std::string OcrEngine::run_manga_ocr_single(const RgbImage& crop, float* out_ent
         };
 
         if (can_batch_beams && cur_b > 1) {
-            std::vector<int64_t> ids_buf(cur_b * cur_seq);
-            std::vector<float> enc_buf(cur_b * enc_stride);
+            ids_buf.resize(cur_b * cur_seq);
             for (size_t b = 0; b < cur_b; ++b) {
                 std::memcpy(ids_buf.data() + b * cur_seq, beams[b].tokens.data(), cur_seq * sizeof(int64_t));
-                std::memcpy(enc_buf.data() + b * enc_stride, enc_hidden.data(), enc_stride * sizeof(float));
             }
             const std::array<int64_t, 2> ids_shape = {static_cast<int64_t>(cur_b), static_cast<int64_t>(cur_seq)};
             const std::array<int64_t, 3> hid_shape = {
@@ -1511,7 +1541,7 @@ std::string OcrEngine::run_manga_ocr_single(const RgbImage& crop, float* out_ent
             };
             std::array<Ort::Value, 2> dec_inputs = {
                 Ort::Value::CreateTensor<int64_t>(mem_info, ids_buf.data(), ids_buf.size(), ids_shape.data(), ids_shape.size()),
-                Ort::Value::CreateTensor<float>(mem_info, enc_buf.data(), enc_buf.size(), hid_shape.data(), hid_shape.size()),
+                Ort::Value::CreateTensor<float>(mem_info, enc_buf.data(), cur_b * enc_stride, hid_shape.data(), hid_shape.size()),
             };
             auto dec_outputs = manga_dec_session_->session->Run(
                 Ort::RunOptions{nullptr}, dec_in_names, dec_inputs.data(), dec_inputs.size(), dec_out_names, 1);
@@ -1663,7 +1693,8 @@ std::vector<std::string> OcrEngine::run_manga_ocr_batch(
         // SAFETY: Cross-session Ort::IoBinding on CUDA causes 0xc0000005 in onnxruntime_providers_cuda.dll on ORT 1.24.
         // Always use the safe host-backed encoder_hidden_states path below.
         bool iobinding_done = false;
-        if (false && is_cuda_enc && is_cuda_dec) {
+        constexpr bool kEnableCrossSessionIoBinding = false;
+        if constexpr (kEnableCrossSessionIoBinding) if (is_cuda_enc && is_cuda_dec) {
             try {
                 Ort::MemoryInfo cuda_mem("Cuda", OrtArenaAllocator, 0, OrtMemTypeDefault);
                 Ort::IoBinding enc_binding(*manga_enc_session_->session);

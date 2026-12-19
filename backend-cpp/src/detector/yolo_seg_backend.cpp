@@ -4,6 +4,7 @@
 #include "cv_typography.hpp"
 #include "geometry_postproc.hpp"
 #include "math_det_ops.hpp"
+#include "../pipeline/model_manager.hpp"
 #include "../pipeline/ort_provider.hpp"
 
 #ifndef NOMINMAX
@@ -561,29 +562,38 @@ std::vector<Point2f> extractSimplifiedPolygon(const InstanceMask& mask) {
     return poly;
 }
 
-std::vector<float> extractTensorAsFloat(const Ort::Value& val) {
+struct FloatTensorView {
+    const float* data = nullptr;
+    std::vector<float> owned;
+    size_t count = 0;
+
+    bool empty() const noexcept { return count == 0 || data == nullptr; }
+    float operator[](size_t i) const noexcept { return data[i]; }
+};
+
+FloatTensorView viewTensorAsFloat(const Ort::Value& val) {
+    FloatTensorView view;
     const auto info = val.GetTensorTypeAndShapeInfo();
-    const size_t count = info.GetElementCount();
+    view.count = info.GetElementCount();
     const auto elem_type = info.GetElementType();
 
-    std::vector<float> out(count);
     if (elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+        view.owned.resize(view.count);
         const auto* ptr = val.GetTensorData<Ort::Float16_t>();
-        for (size_t i = 0; i < count; ++i) {
-            out[i] = halfBitsToFloat(ptr[i].val);
+        for (size_t i = 0; i < view.count; ++i) {
+            view.owned[i] = halfBitsToFloat(ptr[i].val);
         }
+        view.data = view.owned.data();
     } else {
-        const auto* ptr = val.GetTensorData<float>();
-        std::memcpy(out.data(), ptr, count * sizeof(float));
+        view.data = val.GetTensorData<float>();
     }
-    return out;
+    return view;
 }
 
 }  // namespace
 
 Ort::Env& Yolo11SegBackend::sharedEnv() {
-    static Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "VellumYolo11Seg");
-    return env;
+    return mangaflow::pipeline::ModelManager::shared_ort_env();
 }
 
 int Yolo11SegBackend::queryPhysicalCoreCount() noexcept {
@@ -821,8 +831,14 @@ PageDetectionResult Yolo11SegBackend::detectPage(
 
     const auto det_shape = outputs[det_idx].GetTensorTypeAndShapeInfo().GetShape();
     const auto proto_shape = outputs[proto_idx].GetTensorTypeAndShapeInfo().GetShape();
-    const std::vector<float> det_data = extractTensorAsFloat(outputs[det_idx]);
-    const std::vector<float> proto_data = extractTensorAsFloat(outputs[proto_idx]);
+    const FloatTensorView det_data = viewTensorAsFloat(outputs[det_idx]);
+    FloatTensorView proto_data;
+    auto ensureProtoData = [&]() -> const FloatTensorView& {
+        if (!proto_data.data) {
+            proto_data = viewTensorAsFloat(outputs[proto_idx]);
+        }
+        return proto_data;
+    };
 
     // Infer num_classes dynamically from output0: [1, 4 + num_classes + 32, num_anchors]
     const int64_t dim1 = (det_shape.size() >= 2) ? det_shape[1] : 0;
@@ -964,7 +980,7 @@ PageDetectionResult Yolo11SegBackend::detectPage(
         const int mw = bx2 - bx1;
         const int mh = by2 - by1;
 
-        if (mw > 0 && mh > 0 && !proto_data.empty()) {
+        if (mw > 0 && mh > 0 && !ensureProtoData().empty()) {
             det.mask.offset_x = bx1;
             det.mask.offset_y = by1;
             det.mask.width = mw;
@@ -992,6 +1008,7 @@ PageDetectionResult Yolo11SegBackend::detectPage(
             const int pch = py_max - py_min + 1;
 
             proto_prob_crop.resize(static_cast<size_t>(pcw) * static_cast<size_t>(pch));
+            const auto& proto_view = ensureProtoData();
             for (int py = py_min; py <= py_max; ++py) {
                 const size_t dst_prow = static_cast<size_t>(py - py_min) * static_cast<size_t>(pcw);
                 const size_t proto_row = static_cast<size_t>(py) * static_cast<size_t>(proto_w);
@@ -1000,7 +1017,7 @@ PageDetectionResult Yolo11SegBackend::detectPage(
                     const size_t p_off = proto_row + static_cast<size_t>(px);
                     for (int c = 0; c < use_c; ++c) {
                         logit += cand.mask_coeffs[static_cast<size_t>(c)] *
-                                 proto_data[static_cast<size_t>(c) * proto_plane + p_off];
+                                 proto_view[static_cast<size_t>(c) * proto_plane + p_off];
                     }
                     proto_prob_crop[dst_prow + static_cast<size_t>(px - px_min)] = sigmoidf(logit);
                 }
@@ -1012,6 +1029,23 @@ PageDetectionResult Yolo11SegBackend::detectPage(
                 std::vector<float> guide_I(en);
                 std::vector<float> upsampled_p(en);
 
+                std::vector<int> lx0_lut(static_cast<size_t>(ew));
+                std::vector<int> lx1_lut(static_cast<size_t>(ew));
+                std::vector<float> wx0_lut(static_cast<size_t>(ew));
+                std::vector<float> wx1_lut(static_cast<size_t>(ew));
+                for (int x = 0; x < ew; ++x) {
+                    const float crop_x = static_cast<float>(ex1 + x - trim.x) + 0.5f;
+                    const float lb_x = crop_x * lb.scale + static_cast<float>(lb.pad_left);
+                    const float px_f = lb_x * proto_scale_x - 0.5f - static_cast<float>(px_min);
+                    const int lx0 = std::clamp(static_cast<int>(std::floor(px_f)), 0, pcw - 1);
+                    const int lx1 = std::clamp(lx0 + 1, 0, pcw - 1);
+                    const float wx1 = std::clamp(px_f - static_cast<float>(lx0), 0.0f, 1.0f);
+                    lx0_lut[static_cast<size_t>(x)] = lx0;
+                    lx1_lut[static_cast<size_t>(x)] = lx1;
+                    wx0_lut[static_cast<size_t>(x)] = 1.0f - wx1;
+                    wx1_lut[static_cast<size_t>(x)] = wx1;
+                }
+
                 for (int y = 0; y < eh; ++y) {
                     const int gy = ey1 + y;
                     const float crop_y = static_cast<float>(gy - trim.y) + 0.5f;
@@ -1022,30 +1056,25 @@ PageDetectionResult Yolo11SegBackend::detectPage(
                     const float wy1 = std::clamp(py_f - static_cast<float>(ly0), 0.0f, 1.0f);
                     const float wy0 = 1.0f - wy1;
 
-                    const size_t prow0 = static_cast<size_t>(ly0) * static_cast<size_t>(pcw);
-                    const size_t prow1 = static_cast<size_t>(ly1) * static_cast<size_t>(pcw);
-                    const size_t rgb_row = static_cast<size_t>(gy) * static_cast<size_t>(width) * 3ULL;
-                    const size_t erow = static_cast<size_t>(y) * static_cast<size_t>(ew);
+                    const float* prow0_ptr = proto_prob_crop.data() + static_cast<size_t>(ly0) * static_cast<size_t>(pcw);
+                    const float* prow1_ptr = proto_prob_crop.data() + static_cast<size_t>(ly1) * static_cast<size_t>(pcw);
+                    const uint8_t* rgb_ptr = active_rgb + (static_cast<size_t>(gy) * static_cast<size_t>(width) + static_cast<size_t>(ex1)) * 3ULL;
+                    float* g_dst = guide_I.data() + static_cast<size_t>(y) * static_cast<size_t>(ew);
+                    float* p_dst = upsampled_p.data() + static_cast<size_t>(y) * static_cast<size_t>(ew);
 
                     for (int x = 0; x < ew; ++x) {
-                        const int gx = ex1 + x;
-                        const size_t rgb_off = rgb_row + static_cast<size_t>(gx) * 3ULL;
-                        guide_I[erow + static_cast<size_t>(x)] =
-                            static_cast<float>(rgbLuma(active_rgb[rgb_off], active_rgb[rgb_off + 1], active_rgb[rgb_off + 2])) / 255.0f;
+                        const size_t ux = static_cast<size_t>(x);
+                        g_dst[ux] = static_cast<float>(rgbLuma(rgb_ptr[0], rgb_ptr[1], rgb_ptr[2])) * (1.0f / 255.0f);
+                        rgb_ptr += 3;
 
-                        const float crop_x = static_cast<float>(gx - trim.x) + 0.5f;
-                        const float lb_x = crop_x * lb.scale + static_cast<float>(lb.pad_left);
-                        const float px_f = lb_x * proto_scale_x - 0.5f - static_cast<float>(px_min);
-                        const int lx0 = std::clamp(static_cast<int>(std::floor(px_f)), 0, pcw - 1);
-                        const int lx1 = std::clamp(lx0 + 1, 0, pcw - 1);
-                        const float wx1 = std::clamp(px_f - static_cast<float>(lx0), 0.0f, 1.0f);
-                        const float wx0 = 1.0f - wx1;
+                        const int lx0 = lx0_lut[ux];
+                        const int lx1 = lx1_lut[ux];
+                        const float wx0 = wx0_lut[ux];
+                        const float wx1 = wx1_lut[ux];
 
-                        upsampled_p[erow + static_cast<size_t>(x)] =
-                            wy0 * (wx0 * proto_prob_crop[prow0 + static_cast<size_t>(lx0)] +
-                                   wx1 * proto_prob_crop[prow0 + static_cast<size_t>(lx1)]) +
-                            wy1 * (wx0 * proto_prob_crop[prow1 + static_cast<size_t>(lx0)] +
-                                   wx1 * proto_prob_crop[prow1 + static_cast<size_t>(lx1)]);
+                        p_dst[ux] =
+                            wy0 * (wx0 * prow0_ptr[lx0] + wx1 * prow0_ptr[lx1]) +
+                            wy1 * (wx0 * prow1_ptr[lx0] + wx1 * prow1_ptr[lx1]);
                     }
                 }
 
@@ -1067,6 +1096,23 @@ PageDetectionResult Yolo11SegBackend::detectPage(
                 }
                 det.mask.area_px = area_px;
             } else {
+                std::vector<int> lx0_lut(static_cast<size_t>(mw));
+                std::vector<int> lx1_lut(static_cast<size_t>(mw));
+                std::vector<float> wx0_lut(static_cast<size_t>(mw));
+                std::vector<float> wx1_lut(static_cast<size_t>(mw));
+                for (int x = 0; x < mw; ++x) {
+                    const float crop_x = static_cast<float>(bx1 + x - trim.x) + 0.5f;
+                    const float lb_x = crop_x * lb.scale + static_cast<float>(lb.pad_left);
+                    const float px_f = lb_x * proto_scale_x - 0.5f - static_cast<float>(px_min);
+                    const int lx0 = std::clamp(static_cast<int>(std::floor(px_f)), 0, pcw - 1);
+                    const int lx1 = std::clamp(lx0 + 1, 0, pcw - 1);
+                    const float wx1 = std::clamp(px_f - static_cast<float>(lx0), 0.0f, 1.0f);
+                    lx0_lut[static_cast<size_t>(x)] = lx0;
+                    lx1_lut[static_cast<size_t>(x)] = lx1;
+                    wx0_lut[static_cast<size_t>(x)] = 1.0f - wx1;
+                    wx1_lut[static_cast<size_t>(x)] = wx1;
+                }
+
                 double area_px = 0.0;
                 for (int y = 0; y < mh; ++y) {
                     const float crop_y = static_cast<float>(by1 + y - trim.y) + 0.5f;
@@ -1077,26 +1123,22 @@ PageDetectionResult Yolo11SegBackend::detectPage(
                     const float wy1 = std::clamp(py_f - static_cast<float>(ly0), 0.0f, 1.0f);
                     const float wy0 = 1.0f - wy1;
 
-                    const size_t prow0 = static_cast<size_t>(ly0) * static_cast<size_t>(pcw);
-                    const size_t prow1 = static_cast<size_t>(ly1) * static_cast<size_t>(pcw);
-                    const size_t dst_row = static_cast<size_t>(y) * static_cast<size_t>(mw);
+                    const float* prow0_ptr = proto_prob_crop.data() + static_cast<size_t>(ly0) * static_cast<size_t>(pcw);
+                    const float* prow1_ptr = proto_prob_crop.data() + static_cast<size_t>(ly1) * static_cast<size_t>(pcw);
+                    uint8_t* dst_ptr = det.mask.data.data() + static_cast<size_t>(y) * static_cast<size_t>(mw);
                     for (int x = 0; x < mw; ++x) {
-                        const float crop_x = static_cast<float>(bx1 + x - trim.x) + 0.5f;
-                        const float lb_x = crop_x * lb.scale + static_cast<float>(lb.pad_left);
-                        const float px_f = lb_x * proto_scale_x - 0.5f - static_cast<float>(px_min);
-                        const int lx0 = std::clamp(static_cast<int>(std::floor(px_f)), 0, pcw - 1);
-                        const int lx1 = std::clamp(lx0 + 1, 0, pcw - 1);
-                        const float wx1 = std::clamp(px_f - static_cast<float>(lx0), 0.0f, 1.0f);
-                        const float wx0 = 1.0f - wx1;
+                        const size_t ux = static_cast<size_t>(x);
+                        const int lx0 = lx0_lut[ux];
+                        const int lx1 = lx1_lut[ux];
+                        const float wx0 = wx0_lut[ux];
+                        const float wx1 = wx1_lut[ux];
 
                         const float prob =
-                            wy0 * (wx0 * proto_prob_crop[prow0 + static_cast<size_t>(lx0)] +
-                                   wx1 * proto_prob_crop[prow0 + static_cast<size_t>(lx1)]) +
-                            wy1 * (wx0 * proto_prob_crop[prow1 + static_cast<size_t>(lx0)] +
-                                   wx1 * proto_prob_crop[prow1 + static_cast<size_t>(lx1)]);
+                            wy0 * (wx0 * prow0_ptr[lx0] + wx1 * prow0_ptr[lx1]) +
+                            wy1 * (wx0 * prow1_ptr[lx0] + wx1 * prow1_ptr[lx1]);
 
                         if (prob >= kMaskThreshold) {
-                            det.mask.data[dst_row + static_cast<size_t>(x)] = 255;
+                            dst_ptr[ux] = 255;
                             area_px += 1.0;
                         }
                     }
@@ -1789,16 +1831,25 @@ void Yolo11SegBackend::applyV25CvStack(
         }
     }
 
-    // 1. 5-Stage Otsu + Plain-Paper Glyph Mask Refinement (zero bubble-border bleed)
-    const std::vector<uint8_t> refined_page_mask =
-        refineTextMasks(rgbData, width, height, ref_blocks);
+    // 1 & 2. Only run fallback 5-stage refineTextMasks + computePageRoomPolygons when
+    // at least one detection still lacks a valid >=4-vertex room_polygon from runGeometryPostproc.
+    bool any_missing_room = false;
+    for (const auto& d : result.detections) {
+        if (d.room_polygon.size() < 4) {
+            any_missing_room = true;
+            break;
+        }
+    }
+    if (any_missing_room) {
+        const std::vector<uint8_t> refined_page_mask =
+            refineTextMasks(rgbData, width, height, ref_blocks);
 
-    // 2. Conjoined Balloon Waist-Cutting + Watershed Room Polygons (<= 32 vertices)
-    const auto room_polys = computePageRoomPolygons(
-        rgbData, width, height, seeds, bubble_rects, &refined_page_mask, config.enable_waist_cut);
-    for (size_t i = 0; i < result.detections.size() && i < room_polys.size(); ++i) {
-        if (result.detections[i].room_polygon.size() < 4 && room_polys[i].size() >= 4) {
-            result.detections[i].room_polygon = room_polys[i];
+        const auto room_polys = computePageRoomPolygons(
+            rgbData, width, height, seeds, bubble_rects, &refined_page_mask, config.enable_waist_cut);
+        for (size_t i = 0; i < result.detections.size() && i < room_polys.size(); ++i) {
+            if (result.detections[i].room_polygon.size() < 4 && room_polys[i].size() >= 4) {
+                result.detections[i].room_polygon = room_polys[i];
+            }
         }
     }
 

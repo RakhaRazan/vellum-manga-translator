@@ -669,6 +669,11 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
             std::vector<uint8_t> mvb_encoded;
             const uint8_t* write_ptr = reinterpret_cast<const uint8_t*>(upload.content.data());
             size_t write_len = upload.content.size();
+            // Check MVB budget under brief lock, then decode & classify OUTSIDE global lock
+            bool need_mvb_reencode = false;
+            size_t mvb_seq_snapshot = 0;
+            bool mvb_want_jpg = false;
+            int mvb_jpeg_q = sess_jpeg_quality;
             {
                 std::lock_guard<std::mutex> mlk(g_session_mvb_mutex);
                 auto mit = g_session_mvb.find(sid);
@@ -677,29 +682,41 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
                     const uint64_t budget = sm.controller->next_page_budget(sm.page_seq);
                     if (write_len <= budget) {
                         sm.controller->record_passthrough(write_len);
+                        ++sm.page_seq;
                     } else {
-                        int w = 0, h = 0, ch = 0;
-                        std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> dec(
-                            stbi_load_from_memory(write_ptr, static_cast<int>(write_len), &w, &h, &ch, 3),
-                            &stbi_image_free);
-                        if (dec && w > 0 && h > 0) {
-                            const bool is_bw = (ch <= 2) ||
-                                pipeline::ImageUpscaler::classify_page_color(dec.get(), w, h).is_bw;
-                            const bool want_jpg = (sm.format == "pdf") ||
-                                (sm.image_format == ExportImageFormat::Jpg) ||
-                                (write_len >= 2 && write_ptr[0] == 0xFF && write_ptr[1] == 0xD8);
-                            mvb_encoded = sm.controller->encode_page(
-                                dec.get(), w, h, is_bw, true,
-                                want_jpg ? "jpeg" : "png", sm.jpeg_quality, sm.page_seq);
-                            if (!mvb_encoded.empty()) {
-                                write_ptr = mvb_encoded.data();
-                                write_len = mvb_encoded.size();
-                            }
-                        } else {
-                            sm.controller->record_passthrough(write_len);
-                        }
+                        need_mvb_reencode = true;
+                        mvb_seq_snapshot = sm.page_seq++;
+                        mvb_want_jpg = (sm.format == "pdf") ||
+                            (sm.image_format == ExportImageFormat::Jpg) ||
+                            (write_len >= 2 && write_ptr[0] == 0xFF && write_ptr[1] == 0xD8);
+                        mvb_jpeg_q = sm.jpeg_quality;
                     }
-                    ++sm.page_seq;
+                }
+            }
+
+            if (need_mvb_reencode) {
+                int w = 0, h = 0, ch = 0;
+                std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> dec(
+                    stbi_load_from_memory(write_ptr, static_cast<int>(write_len), &w, &h, &ch, 3),
+                    &stbi_image_free);
+                const bool decoded_ok = (dec && w > 0 && h > 0);
+                const bool is_bw = decoded_ok &&
+                    ((ch <= 2) || pipeline::ImageUpscaler::classify_page_color(dec.get(), w, h).is_bw);
+
+                std::lock_guard<std::mutex> mlk(g_session_mvb_mutex);
+                auto mit = g_session_mvb.find(sid);
+                if (mit != g_session_mvb.end() && mit->second.controller && mit->second.controller->enabled()) {
+                    if (decoded_ok) {
+                        mvb_encoded = mit->second.controller->encode_page(
+                            dec.get(), w, h, is_bw, sess_auto_gray,
+                            mvb_want_jpg ? "jpeg" : "png", mvb_jpeg_q, mvb_seq_snapshot);
+                        if (!mvb_encoded.empty()) {
+                            write_ptr = mvb_encoded.data();
+                            write_len = mvb_encoded.size();
+                        }
+                    } else {
+                        mit->second.controller->record_passthrough(write_len);
+                    }
                 }
             }
 

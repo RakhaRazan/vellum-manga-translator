@@ -1170,9 +1170,6 @@ export function solveNarrowBubbleLayout({
   if (!poly) {
     poly = makeInscribedEllipsePolygon(boxW, boxH);
   }
-  const solidity = isPolygonRoom ? computePolygonSolidity(poly) : 1.0;
-  const isConcave = isPolygonRoom && solidity < 0.86;
-  const pole = polylabel(poly, 1.0);
 
   const targetFontSize = Math.max(8, Number(baseFontSize) || 18);
   const hardMinFont = Math.max(7, Math.min(targetFontSize, Number(minFontSize) || 10));
@@ -1242,6 +1239,11 @@ export function solveNarrowBubbleLayout({
       };
     }
   }
+
+  // Compute polygon solidity & pole of inaccessibility ONLY on cache miss
+  const solidity = isPolygonRoom ? computePolygonSolidity(poly) : 1.0;
+  const isConcave = isPolygonRoom && solidity < 0.86;
+  const pole = polylabel(poly, 1.0);
 
   const wholeWordSegments = tokenizeForDP(cleanText, false);
   let hyphenSegments = null;

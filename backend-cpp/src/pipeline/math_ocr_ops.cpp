@@ -94,8 +94,16 @@ bool pointInPolyI(int px, int py, const std::vector<std::array<int, 2>>& poly) n
 }
 
 inline float srgbToLinear(uint8_t u) noexcept {
-    const float c = static_cast<float>(u) / 255.0f;
-    return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    static const std::array<float, 256> kLut = []() {
+        std::array<float, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            const float c = static_cast<float>(i) * (1.0f / 255.0f);
+            t[static_cast<size_t>(i)] =
+                (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        }
+        return t;
+    }();
+    return kLut[u];
 }
 
 inline uint8_t linearToSrgb(float c) noexcept {
@@ -578,9 +586,9 @@ int maskFuriganaSwtInCrop(
             const float dx = sign * gx / mag;
             const float dy = sign * gy / mag;
 
-            std::vector<size_t> ray_pts;
-            ray_pts.reserve(static_cast<size_t>(kMaxRay));
-            ray_pts.push_back(idx);
+            size_t ray_pts[kMaxRay + 1];
+            int ray_count = 0;
+            ray_pts[ray_count++] = idx;
             float ray_len = 0.0f;
             bool hit_opp = false;
 
@@ -594,10 +602,11 @@ int maskFuriganaSwtInCrop(
                     hit_opp = true;
                     break;
                 }
-                ray_pts.push_back(nidx);
+                ray_pts[ray_count++] = nidx;
             }
             if (hit_opp && ray_len >= 1.0f) {
-                for (size_t p : ray_pts) {
+                for (int ri = 0; ri < ray_count; ++ri) {
+                    const size_t p = ray_pts[ri];
                     if (ray_len < swt[p]) swt[p] = ray_len;
                 }
             }

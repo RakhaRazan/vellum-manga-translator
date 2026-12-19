@@ -220,7 +220,7 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
     };
 
     server.Post("/api/projects_cache/autosave", [resolve_autosave_target](const httplib::Request& req, httplib::Response& res) {
-        if (util::trim_ascii(req.body).empty()) {
+        if (util::is_blank_ascii(req.body)) {
             send_json(res, {{"detail", "Empty autosave request body."}}, 400);
             return;
         }
@@ -1039,8 +1039,8 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
         }
 
         auto save_rgb_as_cached_png = [](const uint8_t* data, int dw, int dh) -> json {
-            stbi_write_png_compression_level = 1;
             std::vector<uint8_t> png_buf;
+            png_buf.reserve(static_cast<size_t>(dw) * static_cast<size_t>(dh));
             auto write_cb = [](void* context, void* ptr, int size) {
                 auto* out = static_cast<std::vector<uint8_t>*>(context);
                 const auto* b = static_cast<const uint8_t*>(ptr);

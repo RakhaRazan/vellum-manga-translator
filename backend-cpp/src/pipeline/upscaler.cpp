@@ -145,8 +145,19 @@ std::string clean_upscale_model_name(const fs::path& p) {
 }
 
 Ort::Env& upscale_ort_env() {
-    static Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "vellum_upscaler");
-    return env;
+    return ModelManager::shared_ort_env();
+}
+
+const std::array<Ort::Float16_t, 256>& u8_to_fp16_lut() {
+    static const std::array<Ort::Float16_t, 256> lut = []() {
+        std::array<Ort::Float16_t, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            t[static_cast<size_t>(i)] =
+                Ort::Float16_t::FromBits(float32_to_float16_bits(static_cast<float>(i) * (1.0f / 255.0f)));
+        }
+        return t;
+    }();
+    return lut;
 }
 
 OrtSessionHandle create_tight_upscale_session(const fs::path& model_path, bool force_cpu) {
@@ -154,6 +165,8 @@ OrtSessionHandle create_tight_upscale_session(const fs::path& model_path, bool f
         try {
             Ort::SessionOptions opts;
             configure_session_options(opts, /*is_gpu_session=*/true);
+            enable_shared_env_allocators(opts);
+            try { opts.AddConfigEntry("session.set_denormal_as_zero", "1"); } catch (...) {}
             if (append_gpu_execution_provider(opts, "CUDAExecutionProvider", 0)) {
                 OrtSessionHandle handle;
                 handle.session = std::make_unique<Ort::Session>(upscale_ort_env(), model_path.c_str(), opts);
@@ -168,6 +181,8 @@ OrtSessionHandle create_tight_upscale_session(const fs::path& model_path, bool f
     if (force_cpu) {
         Ort::SessionOptions opts;
         configure_session_options(opts, /*is_gpu_session=*/false);
+        enable_shared_env_allocators(opts);
+        try { opts.AddConfigEntry("session.set_denormal_as_zero", "1"); } catch (...) {}
 
         OrtSessionHandle handle;
         handle.session = std::make_unique<Ort::Session>(upscale_ort_env(), model_path.c_str(), opts);
@@ -246,14 +261,13 @@ PageColorClassification ImageUpscaler::classify_page_color(const uint8_t* rgb, i
             const float yb = 0.5f * (r + g) - b;
             const float drg = rg - rg0;
             const float dyb = yb - yb0;
-            const float chroma = std::sqrt(drg * drg + dyb * dyb);
+            const float chroma_sq = drg * drg + dyb * dyb;
 
             const float cmax = std::max(r, std::max(g, b));
             const float cmin = std::min(r, std::min(g, b));
-            const float sat = (cmax > 1e-4f) ? ((cmax - cmin) / cmax) : 0.0f;
 
             ++total_sampled;
-            if (chroma > 22.0f && sat > 0.15f) {
+            if (chroma_sq > 484.0f && cmax > 1e-4f && (cmax - cmin) > 0.15f * cmax) {
                 ++chromatic_count;
             }
         }
@@ -420,24 +434,23 @@ std::vector<uint8_t> ImageUpscaler::resize_linear_lanczos3(
         }
     }
 
-    // Vertical pass into final sRGB uint8 buffer (dst_h x dst_w x 3)
+    // Vertical pass into final sRGB uint8 buffer (dst_h x dst_w x 3) — row-major sequential access
     std::vector<uint8_t> out(static_cast<size_t>(dst_h) * static_cast<size_t>(dst_w) * 3ULL);
+    std::vector<float> row_acc(static_cast<size_t>(dst_w) * 3ULL);
+    const size_t row_floats = static_cast<size_t>(dst_w) * 3ULL;
     for (int y = 0; y < dst_h; ++y) {
         const auto& kr = y_kernels[static_cast<size_t>(y)];
-        uint8_t* out_row = out.data() + static_cast<size_t>(y) * static_cast<size_t>(dst_w) * 3ULL;
-        for (int x = 0; x < dst_w; ++x) {
-            float r = 0.0f, g = 0.0f, b = 0.0f;
-            for (int k = 0; k < kr.count; ++k) {
-                const float w = kr.weights[static_cast<size_t>(k)];
-                const float* hrow = horiz.data() +
-                    (static_cast<size_t>(kr.start + k) * static_cast<size_t>(dst_w) + static_cast<size_t>(x)) * 3ULL;
-                r += w * hrow[0];
-                g += w * hrow[1];
-                b += w * hrow[2];
+        std::fill(row_acc.begin(), row_acc.end(), 0.0f);
+        for (int k = 0; k < kr.count; ++k) {
+            const float w = kr.weights[static_cast<size_t>(k)];
+            const float* hrow = horiz.data() + static_cast<size_t>(kr.start + k) * row_floats;
+            for (size_t i = 0; i < row_floats; ++i) {
+                row_acc[i] += w * hrow[i];
             }
-            out_row[x * 3 + 0] = lut.to_srgb(r);
-            out_row[x * 3 + 1] = lut.to_srgb(g);
-            out_row[x * 3 + 2] = lut.to_srgb(b);
+        }
+        uint8_t* out_row = out.data() + static_cast<size_t>(y) * row_floats;
+        for (size_t i = 0; i < row_floats; ++i) {
+            out_row[i] = lut.to_srgb(row_acc[i]);
         }
     }
     if (horiz.capacity() > 16ULL * 1024ULL * 1024ULL) {
@@ -842,16 +855,29 @@ void ImageUpscaler::apply_demoire_bilateral(
         for (auto& th : threads) th.join();
     };
 
+    std::vector<uint8_t> luma(static_cast<size_t>(width) * static_cast<size_t>(height));
+    run_parallel([&](int yb, int ye) {
+        for (int y = yb; y < ye; ++y) {
+            const uint8_t* src_row = rgb.data() + static_cast<size_t>(y) * static_cast<size_t>(width) * 3ULL;
+            uint8_t* luma_row = luma.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+            for (int x = 0; x < width; ++x) {
+                luma_row[x] = static_cast<uint8_t>(
+                    (77 * src_row[x * 3 + 0] + 150 * src_row[x * 3 + 1] + 29 * src_row[x * 3 + 2] + 128) >> 8);
+            }
+        }
+    });
+
     // Pass 1: Horizontal 1D bilateral
     run_parallel([&](int yb, int ye) {
         for (int y = yb; y < ye; ++y) {
             const uint8_t* src_row = rgb.data() + static_cast<size_t>(y) * static_cast<size_t>(width) * 3ULL;
+            const uint8_t* luma_row = luma.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
             uint8_t* dst_row = horiz.data() + static_cast<size_t>(y) * static_cast<size_t>(width) * 3ULL;
             for (int x = 0; x < width; ++x) {
                 const int cr = src_row[x * 3 + 0];
                 const int cg = src_row[x * 3 + 1];
                 const int cb = src_row[x * 3 + 2];
-                const int cy = (77 * cr + 150 * cg + 29 * cb + 128) >> 8;
+                const int cy = luma_row[x];
 
                 float sr = static_cast<float>(cr);
                 float sg = static_cast<float>(cg);
@@ -861,21 +887,29 @@ void ImageUpscaler::apply_demoire_bilateral(
                 for (int d = -radius; d <= radius; ++d) {
                     if (d == 0) continue;
                     const int sx = std::clamp(x + d, 0, width - 1);
-                    const int nr = src_row[sx * 3 + 0];
-                    const int ng = src_row[sx * 3 + 1];
-                    const int nb = src_row[sx * 3 + 2];
-                    const int ny = (77 * nr + 150 * ng + 29 * nb + 128) >> 8;
-                    const int diff = std::abs(cy - ny);
+                    const int diff = std::abs(cy - static_cast<int>(luma_row[sx]));
                     const float w = weight_lut[static_cast<size_t>(std::abs(d))][static_cast<size_t>(diff)];
-                    sr += w * static_cast<float>(nr);
-                    sg += w * static_cast<float>(ng);
-                    sb += w * static_cast<float>(nb);
+                    sr += w * static_cast<float>(src_row[sx * 3 + 0]);
+                    sg += w * static_cast<float>(src_row[sx * 3 + 1]);
+                    sb += w * static_cast<float>(src_row[sx * 3 + 2]);
                     wsum += w;
                 }
                 const float inv_w = 1.0f / wsum;
-                dst_row[x * 3 + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(sr * inv_w)), 0, 255));
-                dst_row[x * 3 + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(sg * inv_w)), 0, 255));
-                dst_row[x * 3 + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(sb * inv_w)), 0, 255));
+                dst_row[x * 3 + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(sr * inv_w + 0.5f), 0, 255));
+                dst_row[x * 3 + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(sg * inv_w + 0.5f), 0, 255));
+                dst_row[x * 3 + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>(sb * inv_w + 0.5f), 0, 255));
+            }
+        }
+    });
+
+    // Recompute luma of `horiz` once for Pass 2
+    run_parallel([&](int yb, int ye) {
+        for (int y = yb; y < ye; ++y) {
+            const uint8_t* h_row = horiz.data() + static_cast<size_t>(y) * static_cast<size_t>(width) * 3ULL;
+            uint8_t* luma_row = luma.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+            for (int x = 0; x < width; ++x) {
+                luma_row[x] = static_cast<uint8_t>(
+                    (77 * h_row[x * 3 + 0] + 150 * h_row[x * 3 + 1] + 29 * h_row[x * 3 + 2] + 128) >> 8);
             }
         }
     });
@@ -884,12 +918,13 @@ void ImageUpscaler::apply_demoire_bilateral(
     run_parallel([&](int yb, int ye) {
         for (int y = yb; y < ye; ++y) {
             const uint8_t* crow = horiz.data() + static_cast<size_t>(y) * static_cast<size_t>(width) * 3ULL;
+            const uint8_t* cluma = luma.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
             uint8_t* dst_row = rgb.data() + static_cast<size_t>(y) * static_cast<size_t>(width) * 3ULL;
             for (int x = 0; x < width; ++x) {
                 const int cr = crow[x * 3 + 0];
                 const int cg = crow[x * 3 + 1];
                 const int cb = crow[x * 3 + 2];
-                const int cy = (77 * cr + 150 * cg + 29 * cb + 128) >> 8;
+                const int cy = cluma[x];
 
                 float sr = static_cast<float>(cr);
                 float sg = static_cast<float>(cg);
@@ -900,21 +935,18 @@ void ImageUpscaler::apply_demoire_bilateral(
                     if (d == 0) continue;
                     const int sy = std::clamp(y + d, 0, height - 1);
                     const uint8_t* nrow = horiz.data() + static_cast<size_t>(sy) * static_cast<size_t>(width) * 3ULL;
-                    const int nr = nrow[x * 3 + 0];
-                    const int ng = nrow[x * 3 + 1];
-                    const int nb = nrow[x * 3 + 2];
-                    const int ny = (77 * nr + 150 * ng + 29 * nb + 128) >> 8;
+                    const int ny = luma[static_cast<size_t>(sy) * static_cast<size_t>(width) + static_cast<size_t>(x)];
                     const int diff = std::abs(cy - ny);
                     const float w = weight_lut[static_cast<size_t>(std::abs(d))][static_cast<size_t>(diff)];
-                    sr += w * static_cast<float>(nr);
-                    sg += w * static_cast<float>(ng);
-                    sb += w * static_cast<float>(nb);
+                    sr += w * static_cast<float>(nrow[x * 3 + 0]);
+                    sg += w * static_cast<float>(nrow[x * 3 + 1]);
+                    sb += w * static_cast<float>(nrow[x * 3 + 2]);
                     wsum += w;
                 }
                 const float inv_w = 1.0f / wsum;
-                dst_row[x * 3 + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(sr * inv_w)), 0, 255));
-                dst_row[x * 3 + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(sg * inv_w)), 0, 255));
-                dst_row[x * 3 + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(sb * inv_w)), 0, 255));
+                dst_row[x * 3 + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(sr * inv_w + 0.5f), 0, 255));
+                dst_row[x * 3 + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(sg * inv_w + 0.5f), 0, 255));
+                dst_row[x * 3 + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>(sb * inv_w + 0.5f), 0, 255));
             }
         }
     });
@@ -1228,14 +1260,15 @@ std::vector<uint8_t> ImageUpscaler::run_batch_tiles_locked(
     Ort::Value input_tensor{nullptr};
 
     if (slot.input_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+        const auto& fp16_lut = u8_to_fp16_lut();
         scratch_in_f16_.resize(batch * tile_elems);
         for (size_t b = 0; b < batch; ++b) {
             const uint8_t* src = tile_ptrs[b];
             Ort::Float16_t* dst = scratch_in_f16_.data() + b * tile_elems;
             for (size_t i = 0; i < hw; ++i) {
-                dst[0ULL * hw + i] = Ort::Float16_t::FromBits(float32_to_float16_bits(src[i * 3 + 0] / 255.0f));
-                dst[1ULL * hw + i] = Ort::Float16_t::FromBits(float32_to_float16_bits(src[i * 3 + 1] / 255.0f));
-                dst[2ULL * hw + i] = Ort::Float16_t::FromBits(float32_to_float16_bits(src[i * 3 + 2] / 255.0f));
+                dst[0ULL * hw + i] = fp16_lut[src[i * 3 + 0]];
+                dst[1ULL * hw + i] = fp16_lut[src[i * 3 + 1]];
+                dst[2ULL * hw + i] = fp16_lut[src[i * 3 + 2]];
             }
         }
         input_tensor = Ort::Value::CreateTensor<Ort::Float16_t>(
@@ -1288,9 +1321,9 @@ std::vector<uint8_t> ImageUpscaler::run_batch_tiles_locked(
                 const float r = std::clamp(float16_bits_to_float32(ptr[0ULL * out_hw + i].val), 0.0f, 1.0f);
                 const float g = std::clamp(float16_bits_to_float32(ptr[1ULL * out_hw + i].val), 0.0f, 1.0f);
                 const float bl = std::clamp(float16_bits_to_float32(ptr[2ULL * out_hw + i].val), 0.0f, 1.0f);
-                dst[i * 3 + 0] = static_cast<uint8_t>(std::lround(r * 255.0f));
-                dst[i * 3 + 1] = static_cast<uint8_t>(std::lround(g * 255.0f));
-                dst[i * 3 + 2] = static_cast<uint8_t>(std::lround(bl * 255.0f));
+                dst[i * 3 + 0] = static_cast<uint8_t>(r * 255.0f + 0.5f);
+                dst[i * 3 + 1] = static_cast<uint8_t>(g * 255.0f + 0.5f);
+                dst[i * 3 + 2] = static_cast<uint8_t>(bl * 255.0f + 0.5f);
             }
         }
     } else {
@@ -1302,9 +1335,9 @@ std::vector<uint8_t> ImageUpscaler::run_batch_tiles_locked(
                 const float r = std::clamp(ptr[0ULL * out_hw + i], 0.0f, 1.0f);
                 const float g = std::clamp(ptr[1ULL * out_hw + i], 0.0f, 1.0f);
                 const float bl = std::clamp(ptr[2ULL * out_hw + i], 0.0f, 1.0f);
-                dst[i * 3 + 0] = static_cast<uint8_t>(std::lround(r * 255.0f));
-                dst[i * 3 + 1] = static_cast<uint8_t>(std::lround(g * 255.0f));
-                dst[i * 3 + 2] = static_cast<uint8_t>(std::lround(bl * 255.0f));
+                dst[i * 3 + 0] = static_cast<uint8_t>(r * 255.0f + 0.5f);
+                dst[i * 3 + 1] = static_cast<uint8_t>(g * 255.0f + 0.5f);
+                dst[i * 3 + 2] = static_cast<uint8_t>(bl * 255.0f + 0.5f);
             }
         }
     }
@@ -1325,11 +1358,12 @@ std::vector<uint8_t> ImageUpscaler::run_single_tile_locked(
     Ort::Value input_tensor{nullptr};
 
     if (slot.input_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+        const auto& fp16_lut = u8_to_fp16_lut();
         scratch_in_f16_.resize(3ULL * hw);
         for (size_t i = 0; i < hw; ++i) {
-            scratch_in_f16_[0ULL * hw + i] = Ort::Float16_t::FromBits(float32_to_float16_bits(tile_rgb[i * 3 + 0] / 255.0f));
-            scratch_in_f16_[1ULL * hw + i] = Ort::Float16_t::FromBits(float32_to_float16_bits(tile_rgb[i * 3 + 1] / 255.0f));
-            scratch_in_f16_[2ULL * hw + i] = Ort::Float16_t::FromBits(float32_to_float16_bits(tile_rgb[i * 3 + 2] / 255.0f));
+            scratch_in_f16_[0ULL * hw + i] = fp16_lut[tile_rgb[i * 3 + 0]];
+            scratch_in_f16_[1ULL * hw + i] = fp16_lut[tile_rgb[i * 3 + 1]];
+            scratch_in_f16_[2ULL * hw + i] = fp16_lut[tile_rgb[i * 3 + 2]];
         }
         input_tensor = Ort::Value::CreateTensor<Ort::Float16_t>(
             mem_info, scratch_in_f16_.data(), scratch_in_f16_.size(), in_shape.data(), in_shape.size());

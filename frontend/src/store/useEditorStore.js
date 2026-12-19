@@ -1447,6 +1447,7 @@ const PAGE_BLOB_URL_FIELDS = [
   'upscaledCleanUrl',
   'preUpscaleUrl',
   'thumbUrl',
+  'maskUrl',
 ];
 
 export function safeRevokeBlobUrl(url) {
@@ -3019,13 +3020,12 @@ export const useEditorStore = create((set, get) => ({
           state.activePageId,
           state.selectedLayerIds
         );
+      const restoredPages = [...(previous.pages || [])];
       const historyCap = getHistoryCap(restoredPages);
       const nextFuture = [currentSnapshot, ...future].slice(
         0,
         historyCap
       );
-
-      const restoredPages = [...(previous.pages || [])];
       const restoredActivePageId = restoredPages.some(
         (p) => p.id === previous.activePageId
       )
@@ -3071,9 +3071,8 @@ export const useEditorStore = create((set, get) => ({
           state.activePageId,
           state.selectedLayerIds
         );
-      const nextPast = [...past, currentSnapshot].slice(-getHistoryCap(restoredPages));
-
       const restoredPages = [...(next.pages || [])];
+      const nextPast = [...past, currentSnapshot].slice(-getHistoryCap(restoredPages));
       const restoredActivePageId = restoredPages.some(
         (p) => p.id === next.activePageId
       )

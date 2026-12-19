@@ -672,6 +672,43 @@ struct EncodedChannel {
     std::vector<uint8_t> bytes;  // includes 2-byte compression header + row counts + RLE data
 };
 
+size_t packbits_encode_row_into(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
+    if (!src || len == 0) {
+        return 0;
+    }
+    const size_t start_sz = out.size();
+    size_t i = 0;
+    while (i < len) {
+        size_t run_len = 1;
+        while (i + run_len < len && run_len < 128 && src[i + run_len] == src[i]) {
+            ++run_len;
+        }
+
+        if (run_len >= 3) {
+            out.push_back(static_cast<uint8_t>(static_cast<int8_t>(1 - static_cast<int>(run_len))));
+            out.push_back(src[i]);
+            i += run_len;
+        } else {
+            const size_t lit_start = i;
+            size_t lit_len = 0;
+            while (i < len && lit_len < 128) {
+                size_t next_run = 1;
+                while (i + next_run < len && next_run < 3 && src[i + next_run] == src[i]) {
+                    ++next_run;
+                }
+                if (next_run >= 3) {
+                    break;
+                }
+                ++i;
+                ++lit_len;
+            }
+            out.push_back(static_cast<uint8_t>(lit_len - 1));
+            out.insert(out.end(), src + lit_start, src + lit_start + lit_len);
+        }
+    }
+    return out.size() - start_sz;
+}
+
 EncodedChannel encode_layer_channel_rle(
     int16_t channel_id,
     const uint8_t* layer_pixels,
@@ -692,8 +729,10 @@ EncodedChannel encode_layer_channel_rle(
     }
 
     std::vector<uint8_t> row_buf(static_cast<size_t>(width));
-    std::vector<std::vector<uint8_t>> encoded_rows;
-    encoded_rows.reserve(static_cast<size_t>(height));
+    std::vector<uint16_t> row_counts;
+    row_counts.reserve(static_cast<size_t>(height));
+    std::vector<uint8_t> rle_blob;
+    rle_blob.reserve(static_cast<size_t>(width) * static_cast<size_t>(height) / 2ULL + 64ULL);
 
     for (int32_t y = 0; y < height; ++y) {
         const size_t row_start = static_cast<size_t>(y) * static_cast<size_t>(width) * pixel_stride;
@@ -701,19 +740,17 @@ EncodedChannel encode_layer_channel_rle(
             row_buf[static_cast<size_t>(x)] =
                 layer_pixels[row_start + static_cast<size_t>(x) * pixel_stride + channel_offset];
         }
-        auto rle = packbits_encode_row(row_buf.data(), row_buf.size());
-        if (rle.size() > std::numeric_limits<uint16_t>::max()) {
+        const size_t rle_len = packbits_encode_row_into(row_buf.data(), row_buf.size(), rle_blob);
+        if (rle_len > std::numeric_limits<uint16_t>::max()) {
             throw PsdWriteError("RLE-encoded scanline exceeds PSD v1 16-bit row count limit.");
         }
-        encoded_rows.push_back(std::move(rle));
+        row_counts.push_back(static_cast<uint16_t>(rle_len));
     }
 
-    for (const auto& r : encoded_rows) {
-        w.write_u16(static_cast<uint16_t>(r.size()));
+    for (uint16_t rc : row_counts) {
+        w.write_u16(rc);
     }
-    for (const auto& r : encoded_rows) {
-        w.write_bytes(r);
-    }
+    w.write_bytes(rle_blob);
 
     ch.bytes = w.take();
     return ch;
@@ -1191,8 +1228,10 @@ std::vector<uint8_t> write_psd_bytes(
         const size_t w = static_cast<size_t>(options.width);
 
         std::vector<uint8_t> row_buf(w);
-        std::vector<std::vector<uint8_t>> all_rows;
-        all_rows.reserve(ch_count * h);
+        std::vector<uint16_t> row_counts;
+        row_counts.reserve(ch_count * h);
+        std::vector<uint8_t> rle_blob;
+        rle_blob.reserve((ch_count * h * w) / 2ULL + 64ULL);
 
         for (size_t c = 0; c < ch_count; ++c) {
             for (size_t y = 0; y < h; ++y) {
@@ -1200,22 +1239,20 @@ std::vector<uint8_t> write_psd_bytes(
                 for (size_t x = 0; x < w; ++x) {
                     row_buf[x] = (*comp_ptr)[row_off + x * ch_count + c];
                 }
-                auto rle = packbits_encode_row(row_buf.data(), w);
-                if (rle.size() > std::numeric_limits<uint16_t>::max()) {
+                const size_t rle_len = packbits_encode_row_into(row_buf.data(), w, rle_blob);
+                if (rle_len > std::numeric_limits<uint16_t>::max()) {
                     throw PsdWriteError("Composite RLE scanline exceeds PSD v1 16-bit row count limit.");
                 }
-                all_rows.push_back(std::move(rle));
+                row_counts.push_back(static_cast<uint16_t>(rle_len));
             }
         }
 
         // All scanline byte counts first (ch_count * height * 2 bytes)
-        for (const auto& r : all_rows) {
-            psd.write_u16(static_cast<uint16_t>(r.size()));
+        for (uint16_t rc : row_counts) {
+            psd.write_u16(rc);
         }
         // Followed by all compressed scanline data
-        for (const auto& r : all_rows) {
-            psd.write_bytes(r);
-        }
+        psd.write_bytes(rle_blob);
     }
 
     return psd.take();
