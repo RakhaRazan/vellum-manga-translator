@@ -283,6 +283,42 @@ inline std::string generate_uuid_hex() {
     return out;
 }
 
+inline fs::path to_win32_extended_path(const fs::path& p) {
+    if (p.empty()) {
+        return p;
+    }
+    std::wstring w = p.lexically_normal().wstring();
+    std::replace(w.begin(), w.end(), L'/', L'\\');
+    if (w.rfind(L"\\\\?\\", 0) == 0 || w.rfind(L"\\\\.\\", 0) == 0) {
+        return fs::path(w);
+    }
+    if (w.size() < 240) {
+        return fs::path(w);
+    }
+    if (w.rfind(L"\\\\", 0) == 0) {
+        return fs::path(L"\\\\?\\UNC\\" + w.substr(2));
+    }
+    if (w.size() >= 2 && w[1] == L':') {
+        return fs::path(L"\\\\?\\" + w);
+    }
+    std::error_code ec;
+    const fs::path abs_p = fs::absolute(p, ec);
+    if (!ec) {
+        std::wstring aw = abs_p.lexically_normal().wstring();
+        std::replace(aw.begin(), aw.end(), L'/', L'\\');
+        if (aw.rfind(L"\\\\?\\", 0) == 0 || aw.rfind(L"\\\\.\\", 0) == 0) {
+            return fs::path(aw);
+        }
+        if (aw.rfind(L"\\\\", 0) == 0) {
+            return fs::path(L"\\\\?\\UNC\\" + aw.substr(2));
+        }
+        if (aw.size() >= 2 && aw[1] == L':') {
+            return fs::path(L"\\\\?\\" + aw);
+        }
+    }
+    return fs::path(w);
+}
+
 inline bool atomic_write_bytes(
     const fs::path& target_path,
     const void* data,
@@ -290,7 +326,7 @@ inline bool atomic_write_bytes(
     std::string* error_out = nullptr) {
     std::error_code ec;
     if (target_path.has_parent_path()) {
-        fs::create_directories(target_path.parent_path(), ec);
+        fs::create_directories(to_win32_extended_path(target_path.parent_path()), ec);
         if (ec) {
             if (error_out) {
                 *error_out = "Failed to create directory: " + ec.message();
@@ -299,7 +335,9 @@ inline bool atomic_write_bytes(
         }
     }
 
-    const fs::path tmp_path = fs::path(target_path.wstring() + L"." + utf8_to_wide(generate_uuid_hex().substr(0, 8)) + L".tmp");
+    const fs::path ext_target = to_win32_extended_path(target_path);
+    const fs::path tmp_path = to_win32_extended_path(
+        fs::path(target_path.wstring() + L"." + utf8_to_wide(generate_uuid_hex().substr(0, 8)) + L".tmp"));
     {
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) {
@@ -324,7 +362,7 @@ inline bool atomic_write_bytes(
 
     if (!MoveFileExW(
             tmp_path.c_str(),
-            target_path.c_str(),
+            ext_target.c_str(),
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         const DWORD win_err = GetLastError();
         fs::remove(tmp_path, ec);

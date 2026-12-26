@@ -36,6 +36,7 @@ struct InpaintOptions {
     bool allow_model_fallback = true;
     bool enable_3tier_inpaint = true;             // 3-Tier CPU-First Inpainting (Tier 1 Flat Median -> Tier 2 Plane+Telea -> Tier 3 Neural 256px)
     bool enable_tone_match = true;                // Post-neural 4x3 Ridge Affine Color Regression + sigma=24px Gaussian residual diffusion
+    std::vector<std::array<int, 4>> force_tier3_bboxes;  // Bboxes (e.g. BorderlessDialogue) that MUST bypass CPU Tier 1/2 and route directly to Tier 3 LaMa/AOT
 };
 
 struct InpaintResult {

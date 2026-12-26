@@ -67,6 +67,7 @@ nlohmann::json toSchemaV2Json(const PageDetectionResult& result) {
             {"panel_id", d.panel_id},
             {"speaker_id", d.speaker_cluster_id},
             {"is_cross_panel", d.is_cross_panel},
+            {"is_neural_rescue", d.is_neural_rescue},
             {"class_id", static_cast<int>(d.class_id)},
             {"class_name", d.class_name.empty() ? class_id_to_string(d.class_id) : d.class_name},
             {"confidence", d.confidence},

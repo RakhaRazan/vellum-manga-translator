@@ -926,7 +926,8 @@ bool natural_path_less(const std::string& a, const std::string& b) {
 std::string sanitize_export_filename(
     const std::optional<std::string>& raw_name,
     const std::string& extension,
-    const std::string& default_stem) {
+    const std::string& default_stem,
+    size_t max_stem_utf16) {
     std::string raw = raw_name.has_value() ? util::trim_ascii(*raw_name) : "";
     if (!raw.empty()) {
         std::replace(raw.begin(), raw.end(), '\\', '/');
@@ -963,36 +964,75 @@ std::string sanitize_export_filename(
     while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '.' || cleaned.back() == '_')) {
         cleaned.pop_back();
     }
-    // Guard against Windows reserved device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9)
-    const std::string stem_upper = [&]() {
-        std::string u;
-        u.reserve(cleaned.size());
-        for (unsigned char ch : cleaned) {
-            if (ch == '.') break;
-            u.push_back(static_cast<char>(std::toupper(ch)));
+
+    auto guard_reserved_name = [](std::string& s) {
+        const std::string stem_upper = [&]() {
+            std::string u;
+            u.reserve(s.size());
+            for (unsigned char ch : s) {
+                if (ch == '.') break;
+                u.push_back(static_cast<char>(std::toupper(ch)));
+            }
+            return u;
+        }();
+        if (stem_upper == "CON" || stem_upper == "PRN" || stem_upper == "AUX" || stem_upper == "NUL" ||
+            (stem_upper.size() == 4 &&
+             (stem_upper.rfind("COM", 0) == 0 || stem_upper.rfind("LPT", 0) == 0) &&
+             stem_upper[3] >= '1' && stem_upper[3] <= '9')) {
+            s = "_" + s;
         }
-        return u;
-    }();
-    if (stem_upper == "CON" || stem_upper == "PRN" || stem_upper == "AUX" || stem_upper == "NUL" ||
-        (stem_upper.size() == 4 &&
-         (stem_upper.rfind("COM", 0) == 0 || stem_upper.rfind("LPT", 0) == 0) &&
-         stem_upper[3] >= '1' && stem_upper[3] <= '9')) {
-        cleaned = "_" + cleaned;
-    }
+    };
+
+    guard_reserved_name(cleaned);
     if (cleaned.empty()) {
         cleaned = default_stem;
     }
-    if (cleaned.size() > 120) {
-        size_t cut = 120;
-        // Never split a multi-byte UTF-8 continuation byte (10xxxxxx)
-        while (cut > 0 && (static_cast<unsigned char>(cleaned[cut]) & 0xC0u) == 0x80u) {
-            --cut;
+
+    // Truncate by UTF-16 code units without splitting UTF-8 sequences or UTF-16 surrogate pairs
+    const size_t effective_max = std::max<size_t>(1, max_stem_utf16);
+    size_t utf16_units = 0;
+    size_t byte_pos = 0;
+    while (byte_pos < cleaned.size()) {
+        const unsigned char b0 = static_cast<unsigned char>(cleaned[byte_pos]);
+        size_t seq_len = 1;
+        size_t cp_utf16 = 1;
+        if (b0 < 0x80u) {
+            seq_len = 1;
+            cp_utf16 = 1;
+        } else if ((b0 & 0xE0u) == 0xC0u &&
+                   byte_pos + 1 < cleaned.size() &&
+                   (static_cast<unsigned char>(cleaned[byte_pos + 1]) & 0xC0u) == 0x80u) {
+            seq_len = 2;
+            cp_utf16 = 1;
+        } else if ((b0 & 0xF0u) == 0xE0u &&
+                   byte_pos + 2 < cleaned.size() &&
+                   (static_cast<unsigned char>(cleaned[byte_pos + 1]) & 0xC0u) == 0x80u &&
+                   (static_cast<unsigned char>(cleaned[byte_pos + 2]) & 0xC0u) == 0x80u) {
+            seq_len = 3;
+            cp_utf16 = 1;
+        } else if ((b0 & 0xF8u) == 0xF0u &&
+                   byte_pos + 3 < cleaned.size() &&
+                   (static_cast<unsigned char>(cleaned[byte_pos + 1]) & 0xC0u) == 0x80u &&
+                   (static_cast<unsigned char>(cleaned[byte_pos + 2]) & 0xC0u) == 0x80u &&
+                   (static_cast<unsigned char>(cleaned[byte_pos + 3]) & 0xC0u) == 0x80u) {
+            seq_len = 4;
+            cp_utf16 = 2;
         }
-        cleaned.resize(cut);
-        while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '.' || cleaned.back() == '_')) {
+        if (utf16_units + cp_utf16 > effective_max) {
+            break;
+        }
+        utf16_units += cp_utf16;
+        byte_pos += seq_len;
+    }
+    if (byte_pos < cleaned.size()) {
+        cleaned.resize(byte_pos);
+        while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '.')) {
             cleaned.pop_back();
         }
-        if (cleaned.empty()) cleaned = default_stem;
+        guard_reserved_name(cleaned);
+        if (cleaned.empty()) {
+            cleaned = default_stem;
+        }
     }
     return cleaned + "." + extension;
 }

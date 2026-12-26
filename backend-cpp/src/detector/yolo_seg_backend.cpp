@@ -1881,6 +1881,68 @@ void Yolo11SegBackend::applyV25CvStack(
                     d.outline = std::nullopt;
                 }
             }
+
+            // Contrasting Halo Typography for BorderlessDialogue:
+            // Sample outer background strictly outside the text mask (and outside the box ring)
+            // so floating dialogue always renders with crisp dark ink + solid white stroke
+            // (or white ink + solid black stroke on pitch-black artwork).
+            if (d.class_id == ClassId::BorderlessDialogue && rgbData != nullptr) {
+                const float ty_scale = std::clamp(
+                    static_cast<float>(std::max(width, height)) / 1400.0f, 0.5f, 3.0f);
+                const int pad_out = std::clamp(static_cast<int>(std::lround(10.0f * ty_scale)), 6, 18);
+                const int bx1 = std::clamp(static_cast<int>(std::floor(d.bbox.x1)), 0, width - 1);
+                const int by1 = std::clamp(static_cast<int>(std::floor(d.bbox.y1)), 0, height - 1);
+                const int bx2 = std::clamp(static_cast<int>(std::ceil(d.bbox.x2)), bx1 + 1, width);
+                const int by2 = std::clamp(static_cast<int>(std::ceil(d.bbox.y2)), by1 + 1, height);
+                const int ox1 = std::max(0, bx1 - pad_out);
+                const int oy1 = std::max(0, by1 - pad_out);
+                const int ox2 = std::min(width, bx2 + pad_out);
+                const int oy2 = std::min(height, by2 + pad_out);
+
+                const bool has_local_mask =
+                    !d.mask.empty() &&
+                    d.mask.data.size() >= static_cast<size_t>(d.mask.width) * static_cast<size_t>(d.mask.height);
+
+                std::array<int, 256> bg_hist{};
+                int bg_cnt = 0;
+                for (int y = oy1; y < oy2; y += 2) {
+                    const size_t srow = static_cast<size_t>(y) * static_cast<size_t>(width) * 3ULL;
+                    for (int x = ox1; x < ox2; x += 2) {
+                        if (has_local_mask) {
+                            const int mx = x - d.mask.offset_x;
+                            const int my = y - d.mask.offset_y;
+                            if (mx >= 0 && mx < d.mask.width && my >= 0 && my < d.mask.height &&
+                                d.mask.data[static_cast<size_t>(my) * static_cast<size_t>(d.mask.width) + static_cast<size_t>(mx)] != 0) {
+                                continue;
+                            }
+                        } else if (x >= bx1 && x < bx2 && y >= by1 && y < by2) {
+                            continue;
+                        }
+                        const size_t off = srow + static_cast<size_t>(x) * 3ULL;
+                        const int lum = rgbLuma(rgbData[off], rgbData[off + 1], rgbData[off + 2]);
+                        ++bg_hist[static_cast<size_t>(lum)];
+                        ++bg_cnt;
+                    }
+                }
+                int outer_bg_med = 120;
+                if (bg_cnt > 0) {
+                    int acc = 0;
+                    const int half = bg_cnt / 2;
+                    for (int b = 0; b < 256; ++b) {
+                        acc += bg_hist[static_cast<size_t>(b)];
+                        if (acc >= half) { outer_bg_med = b; break; }
+                    }
+                }
+
+                const int stroke_w = std::clamp(static_cast<int>(std::lround(3.5f * ty_scale)), 3, 5);
+                if (outer_bg_med < 35) {
+                    d.text_color = std::array<uint8_t, 3>{248, 248, 248};
+                    d.outline = BubbleOutlineInfo{{16, 16, 16}, stroke_w};
+                } else {
+                    d.text_color = std::array<uint8_t, 3>{17, 17, 17};
+                    d.outline = BubbleOutlineInfo{{255, 255, 255}, stroke_w};
+                }
+            }
         }
     }
 }

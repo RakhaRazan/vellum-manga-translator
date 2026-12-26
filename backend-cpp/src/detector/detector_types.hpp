@@ -145,6 +145,7 @@ struct BubbleDetection {
     int panel_id = -1;          // -1 = unassociated
     int speaker_cluster_id = -1; // -1 = unclustered / non-dialogue
     bool is_cross_panel = false;
+    bool is_neural_rescue = false;
     ClassId class_id = ClassId::SpeechBubble;
     std::string class_name;
     float confidence = 0.0f;
@@ -190,6 +191,7 @@ struct DetectorConfig {
     bool enable_cv_style_detect = true;
     bool enable_waist_cut = true;
     bool auto_deskew_scans = false;
+    bool neural_borderless_rescue = false;
     DetectorPrecision precision = DetectorPrecision::Balanced;
     int extreme_balloon_sensitivity = 50;  // 0..100 (0=Off, 25=Low, 50=Balanced, 75=High, 100=Max Recall)
     bool is_subpass = false;

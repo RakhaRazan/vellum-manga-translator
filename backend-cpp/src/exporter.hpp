@@ -140,7 +140,8 @@ bool natural_path_less(const std::string& a, const std::string& b);
 std::string sanitize_export_filename(
     const std::optional<std::string>& raw_name,
     const std::string& extension,
-    const std::string& default_stem = "translated_comic");
+    const std::string& default_stem = "translated_comic",
+    size_t max_stem_utf16 = 235);
 ExportImageFormat parse_export_image_format(const std::optional<std::string>& raw);
 
 // Decode a JSON export image reference (`data:image/...;base64,...`, raw base64, or `/api/cache/images/...`)

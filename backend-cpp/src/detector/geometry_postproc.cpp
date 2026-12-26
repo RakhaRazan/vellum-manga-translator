@@ -311,7 +311,9 @@ void filterSfxAndMicroArtifacts(
             continue;
         }
         if (min_mask_area > 0.0 && effectiveMaskAreaPx(det) < min_mask_area) {
-            continue;
+            if (!(det.class_id == ClassId::BorderlessDialogue && det.is_neural_rescue && det.mask.area_px >= 64.0)) {
+                continue;
+            }
         }
 
         // SFX suppression for dialogue candidates (0..5)
@@ -907,7 +909,7 @@ void runGeometryPostproc(
     const bool has_solid_bubble_mask =
         (result.runtime_meta.backend == BackendType::Yolo11Seg);
     for (auto& det : result.detections) {
-        if (has_solid_bubble_mask && !det.mask.empty()) {
+        if (has_solid_bubble_mask && !det.is_neural_rescue && !det.mask.empty()) {
             det.safe_bbox = computeSafeBBox(det.bbox, det.mask);
         } else if (!det.safe_bbox.is_valid()) {
             const float bw = det.bbox.width();
@@ -1253,6 +1255,76 @@ void runGeometryPostproc(
     }
 
     associateBubblesWithPanels(result.detections, result.panels);
+
+    // Horizontal breathing room for tall, narrow vertical BorderlessDialogue strips
+    // so horizontal English/Indonesian text wraps cleanly without tiny hyphenated slivers.
+    if (result.image_width >= 64 && result.image_height >= 64) {
+        const float img_w_f = static_cast<float>(result.image_width);
+        const float img_h_f = static_cast<float>(result.image_height);
+        const float scale = std::clamp(std::max(img_w_f, img_h_f) / 1400.0f, 0.5f, 3.0f);
+
+        for (size_t i = 0; i < result.detections.size(); ++i) {
+            auto& det = result.detections[i];
+            if (det.class_id != ClassId::BorderlessDialogue || !det.safe_bbox.is_valid()) {
+                continue;
+            }
+            const float bw = det.safe_bbox.width();
+            const float bh = det.safe_bbox.height();
+            if (bh <= bw * 1.7f) {
+                continue;
+            }
+
+            float px1 = 6.0f;
+            float px2 = img_w_f - 6.0f;
+            if (det.panel_id >= 0) {
+                for (const auto& pnl : result.panels) {
+                    if (pnl.id == det.panel_id && pnl.bbox.is_valid()) {
+                        px1 = std::max(0.0f, pnl.bbox.x1 + 6.0f);
+                        px2 = std::min(img_w_f, pnl.bbox.x2 - 6.0f);
+                        break;
+                    }
+                }
+            }
+            const float panel_w = std::max(bw, px2 - px1);
+            const float target_w = std::min(
+                panel_w * 0.48f,
+                std::max(bw * 1.85f, std::min(bh * 0.52f, 180.0f * scale)));
+            if (target_w <= bw + 2.0f) {
+                continue;
+            }
+
+            const float cx = det.safe_bbox.cx();
+            float nx1 = std::clamp(cx - 0.5f * target_w, px1, det.safe_bbox.x1);
+            float nx2 = std::clamp(cx + 0.5f * target_w, det.safe_bbox.x2, px2);
+
+            // Trim to avoid colliding with neighboring dialogue boxes that share vertical span
+            for (size_t j = 0; j < result.detections.size(); ++j) {
+                if (i == j) continue;
+                const auto& other = result.detections[j];
+                if (!is_dialogue_class(other.class_id) || !other.bbox.is_valid()) continue;
+                const float ov_y = std::min(det.safe_bbox.y2, other.bbox.y2) -
+                                   std::max(det.safe_bbox.y1, other.bbox.y1);
+                if (ov_y <= 4.0f) continue;
+                if (other.bbox.x2 <= det.safe_bbox.x1 + 2.0f) {
+                    nx1 = std::max(nx1, std::min(det.safe_bbox.x1, other.bbox.x2 + 4.0f));
+                } else if (other.bbox.x1 >= det.safe_bbox.x2 - 2.0f) {
+                    nx2 = std::min(nx2, std::max(det.safe_bbox.x2, other.bbox.x1 - 4.0f));
+                }
+            }
+
+            if (nx2 > nx1 + 4.0f) {
+                det.safe_bbox.x1 = nx1;
+                det.safe_bbox.x2 = nx2;
+                det.room_polygon = {
+                    Point2f{det.safe_bbox.x1, det.safe_bbox.y1},
+                    Point2f{det.safe_bbox.x2, det.safe_bbox.y1},
+                    Point2f{det.safe_bbox.x2, det.safe_bbox.y2},
+                    Point2f{det.safe_bbox.x1, det.safe_bbox.y2}
+                };
+            }
+        }
+    }
+
     sortReadingOrder(
         result.panels,
         result.detections,
@@ -1293,6 +1365,31 @@ std::vector<uint8_t> buildTextStrokeInpaintMask(
         }
         if (!det.bbox.is_valid()) {
             continue;
+        }
+
+        // Neural-rescued BorderlessDialogue carries CTD's tight pixel-level text segmentation mask
+        // (already modestly dilated by 2-3px to cover white outlines). Stamp it directly into out_mask
+        // so textured manga artwork inside the bounding box is NEVER masked as a giant rectangular patch.
+        if (det.class_id == ClassId::BorderlessDialogue && det.is_neural_rescue && !det.mask.empty() &&
+            det.mask.data.size() >= static_cast<size_t>(det.mask.width) * static_cast<size_t>(det.mask.height)) {
+            int stamped_px = 0;
+            for (int my = 0; my < det.mask.height; ++my) {
+                const int gy = det.mask.offset_y + my;
+                if (gy < 0 || gy >= height) continue;
+                const size_t mrow = static_cast<size_t>(my) * static_cast<size_t>(det.mask.width);
+                const size_t drow = static_cast<size_t>(gy) * static_cast<size_t>(width);
+                for (int mx = 0; mx < det.mask.width; ++mx) {
+                    const int gx = det.mask.offset_x + mx;
+                    if (gx < 0 || gx >= width) continue;
+                    if (det.mask.data[mrow + static_cast<size_t>(mx)] != 0) {
+                        out_mask[drow + static_cast<size_t>(gx)] = 255;
+                        ++stamped_px;
+                    }
+                }
+            }
+            if (stamped_px >= 16) {
+                continue;
+            }
         }
 
         const bool is_borderless = (det.class_id == ClassId::BorderlessDialogue);

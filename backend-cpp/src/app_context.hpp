@@ -418,6 +418,25 @@ struct AppContext {
         rgb_cache_lru.shrink_to_fit();
     }
 
+    void evict_cached_rgb_by_ids(const std::unordered_set<std::string>& ids) {
+        if (ids.empty()) return;
+        std::lock_guard<std::mutex> lock(rgb_cache_mutex);
+        rgb_cache_lru.erase(
+            std::remove_if(rgb_cache_lru.begin(), rgb_cache_lru.end(), [&](const CachedRgbPage& entry) {
+                for (const auto& id : ids) {
+                    if (entry.key == ("cache:" + id) || entry.key == id) {
+                        return true;
+                    }
+                    if (entry.key.rfind("cache:" + id + "|", 0) == 0 ||
+                        entry.key.rfind(id + "|", 0) == 0) {
+                        return true;
+                    }
+                }
+                return false;
+            }),
+            rgb_cache_lru.end());
+    }
+
     // Dedicated Single-Thread Async PNG Cache Writer (bounded queue MAX_PENDING = 4)
     struct AsyncPngJob {
         std::string image_id;
@@ -582,6 +601,17 @@ struct AppContext {
 
     void wait_for_path(const fs::path& p, int timeout_ms = 5000) {
         wait_for_pending_image(p.filename().string(), timeout_ms);
+    }
+
+    void flush_async_png_writer(int timeout_ms = 10000) {
+        std::unique_lock<std::mutex> lock(async_png_mutex);
+        if (!async_png_started) return;
+        async_png_cv.wait_for(
+            lock,
+            std::chrono::milliseconds(std::max(1, timeout_ms)),
+            [this]() {
+                return async_png_queue.empty() && async_png_pending_ids.empty();
+            });
     }
 
     void stop_async_png_writer() {

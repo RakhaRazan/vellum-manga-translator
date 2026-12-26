@@ -1119,10 +1119,14 @@ export async function exportPagesArchive(
       const finJson = await finResp.json();
       const downloadUrl = resolveImageSrc(finJson.download_url, apiBaseUrl);
       return {
+        ok: Boolean(finJson.ok ?? true),
+        sessionId: finJson.session_id || sessionId,
         downloadUrl,
         savedPath: finJson.saved_path || null,
         filename: finJson.filename || `${filename}.${fmt}`,
         pageCount: finJson.page_count || uploadedCount,
+        sizeBytes: Number(finJson.size_bytes ?? 0),
+        mvbStats: finJson.mvb_stats || null,
       };
     } catch (err) {
       fetch(`${base}/api/export/session/${encodeURIComponent(sessionId)}/cancel`, {
@@ -1408,17 +1412,21 @@ export async function exportPagesPsd(
   if (contentType.includes('application/json')) {
     const jsonRes = await resp.json();
     return {
+      ok: Boolean(jsonRes.ok ?? true),
       savedPath: jsonRes.saved_path || null,
       filename: jsonRes.filename || `${filename}.${isZip ? 'zip' : 'psd'}`,
       pageCount: jsonRes.page_count || payloadPages.length,
+      sizeBytes: Number(jsonRes.size_bytes ?? 0),
       isZip: Boolean(jsonRes.is_zip ?? isZip),
     };
   }
   const outBlob = await resp.blob();
   return {
+    ok: outBlob.size > 0,
     blob: outBlob,
     filename: `${filename}.${isZip ? 'zip' : 'psd'}`,
     pageCount: payloadPages.length,
+    sizeBytes: outBlob.size,
     isZip,
   };
 }

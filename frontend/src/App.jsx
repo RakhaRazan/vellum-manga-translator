@@ -53,6 +53,9 @@ import {
   BATCH_QUEUE_PREFS_KEY,
   pickNativeSavePath,
   saveBlobWithPicker,
+  collectPageCacheImageIds,
+  revokePageBlobUrls,
+  purgeProjectCache,
 } from './utils/pipelineApi.js';
 import { useBatchProcessor } from './hooks/useBatchProcessor.js';
 
@@ -1047,6 +1050,52 @@ export default function App() {
   );
 
   // Export current Konva canvas as a full-resolution .png or .jpg image
+  const maybeAutoDeleteSingleTlCache = useCallback(
+    async (verifiedSizeBytes, exportSessionId = '') => {
+      const enabled = Boolean(
+        useEditorStore.getState().pipelineConfig.autoDeleteTitleCacheAfterExport
+      );
+      if (!enabled || Number(verifiedSizeBytes || 0) <= 0) {
+        return false;
+      }
+      const currentPages = useEditorStore.getState().pages || [];
+      const pid = projectCacheIdRef.current || '';
+      const imageIds = collectPageCacheImageIds(currentPages);
+      try {
+        const purgeRes = await purgeProjectCache(
+          {
+            projectId: pid,
+            imageIds,
+            clearAutosave: true,
+            keepConversation: false,
+            exportSessionId,
+          },
+          { apiBaseUrl }
+        );
+        revokePageBlobUrls(currentPages);
+        projectCacheIdRef.current = `proj_${Date.now()}`;
+        replaceProjectState({ pages: [], activePageId: null });
+        setImportBaseName('');
+        setPageFilter('all');
+        setAutosaveSnapshot(null);
+        try {
+          localStorage.removeItem(AUTOSAVE_STORAGE_KEY);
+        } catch {
+          // ignore localStorage errors
+        }
+        const freedMb = (Number(purgeRes?.freedBytes || 0) / (1024 * 1024)).toFixed(1);
+        setStatusBanner({
+          type: 'success',
+          message: `Exported & cache cleared (${freedMb} MB freed)`,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [apiBaseUrl, replaceProjectState]
+  );
+
   const handleExportImage = useCallback(
     async (format = 'png') => {
       if (!canvasRef.current || !activePage) return;
@@ -1090,10 +1139,16 @@ export default function App() {
             throw new Error(errJson?.detail || `HTTP ${saveResp.status}`);
           }
           const saveData = await saveResp.json();
-          setStatusBanner({
-            type: 'success',
-            message: `Exported to ${saveData.saved_path || picked.path || filename} (${activePage.dimensions?.width || ''}×${activePage.dimensions?.height || ''}px).`,
-          });
+          if (!saveData?.ok || Number(saveData?.size_bytes || 0) <= 0) {
+            throw new Error('Export verification failed: saved file is empty.');
+          }
+          const cleared = await maybeAutoDeleteSingleTlCache(saveData.size_bytes);
+          if (!cleared) {
+            setStatusBanner({
+              type: 'success',
+              message: `Exported to ${saveData.saved_path || picked.path || filename} (${activePage.dimensions?.width || ''}×${activePage.dimensions?.height || ''}px).`,
+            });
+          }
           return;
         }
 
@@ -1103,10 +1158,13 @@ export default function App() {
         });
         if (saveRes?.cancelled) return;
 
-        setStatusBanner({
-          type: 'success',
-          message: `Exported ${saveRes.filename || filename} (${activePage.dimensions?.width || ''}×${activePage.dimensions?.height || ''}px).`,
-        });
+        const cleared = await maybeAutoDeleteSingleTlCache(blob.size);
+        if (!cleared) {
+          setStatusBanner({
+            type: 'success',
+            message: `Exported ${saveRes.filename || filename} (${activePage.dimensions?.width || ''}×${activePage.dimensions?.height || ''}px).`,
+          });
+        }
       } catch (err) {
         setStatusBanner({
           type: 'error',
@@ -1285,16 +1343,21 @@ export default function App() {
           if (contentType.includes('application/json')) {
             const jsonRes = await resp.json();
             result = {
+              ok: Boolean(jsonRes.ok ?? true),
               savedPath: jsonRes.saved_path || picked.dir,
               filename: defaultFilename,
               pageCount: seq,
+              sizeBytes: Number(jsonRes.size_bytes ?? 0),
               mvbStats: jsonRes.mvb_stats || null,
             };
           } else {
+            const outBlob = await resp.blob();
             result = {
-              blob: await resp.blob(),
+              ok: outBlob.size > 0,
+              blob: outBlob,
               filename: defaultFilename,
               pageCount: seq,
+              sizeBytes: outBlob.size,
             };
           }
         }
@@ -1305,12 +1368,18 @@ export default function App() {
             : '';
 
         if (result?.savedPath) {
-          setStatusBanner({
-            type: 'success',
-            message: `Exported ${result.pageCount} page${
-              result.pageCount === 1 ? '' : 's'
-            } at 1:1 native resolution to ${result.savedPath}${mvbSuffix}.`,
-          });
+          if (result.ok === false || Number(result.sizeBytes || 0) <= 0) {
+            throw new Error('Export verification failed: finalized archive is empty.');
+          }
+          const cleared = await maybeAutoDeleteSingleTlCache(result.sizeBytes, result.sessionId || '');
+          if (!cleared) {
+            setStatusBanner({
+              type: 'success',
+              message: `Exported ${result.pageCount} page${
+                result.pageCount === 1 ? '' : 's'
+              } at 1:1 native resolution to ${result.savedPath}${mvbSuffix}.`,
+            });
+          }
           return;
         }
 
@@ -1321,12 +1390,15 @@ export default function App() {
           document.body.appendChild(link);
           link.click();
           document.body.removeChild(link);
-          setStatusBanner({
-            type: 'success',
-            message: `Exported ${result.pageCount} page${
-              result.pageCount === 1 ? '' : 's'
-            } at 1:1 native resolution to ${result.filename}${mvbSuffix}.`,
-          });
+          const cleared = await maybeAutoDeleteSingleTlCache(result.sizeBytes || 1);
+          if (!cleared) {
+            setStatusBanner({
+              type: 'success',
+              message: `Exported ${result.pageCount} page${
+                result.pageCount === 1 ? '' : 's'
+              } at 1:1 native resolution to ${result.filename}${mvbSuffix}.`,
+            });
+          }
           return;
         }
 
@@ -1340,12 +1412,15 @@ export default function App() {
           setStatusBanner(null);
           return;
         }
-        setStatusBanner({
-          type: 'success',
-          message: `Exported ${result.pageCount} page${
-            result.pageCount === 1 ? '' : 's'
-          } at 1:1 native resolution to ${saveRes.filename || result.filename}.${mvbSuffix}`,
-        });
+        const cleared = await maybeAutoDeleteSingleTlCache(result.blob?.size || result.sizeBytes);
+        if (!cleared) {
+          setStatusBanner({
+            type: 'success',
+            message: `Exported ${result.pageCount} page${
+              result.pageCount === 1 ? '' : 's'
+            } at 1:1 native resolution to ${saveRes.filename || result.filename}.${mvbSuffix}`,
+          });
+        }
       } catch (err) {
         setStatusBanner({
           type: 'error',
@@ -1423,12 +1498,18 @@ export default function App() {
       });
 
       if (result?.savedPath) {
-        setStatusBanner({
-          type: 'success',
-          message: `Exported ${result.pageCount} layered PSD page${
-            result.pageCount === 1 ? '' : 's'
-          } to ${result.savedPath}.`,
-        });
+        if (result.ok === false || Number(result.sizeBytes || 0) <= 0) {
+          throw new Error('PSD export verification failed: output file is empty.');
+        }
+        const cleared = await maybeAutoDeleteSingleTlCache(result.sizeBytes);
+        if (!cleared) {
+          setStatusBanner({
+            type: 'success',
+            message: `Exported ${result.pageCount} layered PSD page${
+              result.pageCount === 1 ? '' : 's'
+            } to ${result.savedPath}.`,
+          });
+        }
         return;
       }
 
@@ -1444,12 +1525,15 @@ export default function App() {
         return;
       }
 
-      setStatusBanner({
-        type: 'success',
-        message: `Exported ${result.pageCount} layered PSD page${
-          result.pageCount === 1 ? '' : 's'
-        } to ${saveRes.filename || result.filename}.`,
-      });
+      const cleared = await maybeAutoDeleteSingleTlCache(result.blob?.size || result.sizeBytes);
+      if (!cleared) {
+        setStatusBanner({
+          type: 'success',
+          message: `Exported ${result.pageCount} layered PSD page${
+            result.pageCount === 1 ? '' : 's'
+          } to ${saveRes.filename || result.filename}.`,
+        });
+      }
     } catch (err) {
       setStatusBanner({
         type: 'error',

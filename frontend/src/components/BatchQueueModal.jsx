@@ -92,10 +92,21 @@ export default function BatchQueueModal({
   const [sheetBusy, setSheetBusy] = useState(false);
   const [sheetFeedback, setSheetFeedback] = useState(null);
 
-  const { upscalePreset, upscaleSmartSkip } = useEditorStore(
+  const {
+    upscalePreset,
+    upscaleSmartSkip,
+    autoDeleteTitleCacheAfterExport,
+    updatePipelineConfig,
+    persistSettingsToBackend,
+  } = useEditorStore(
     useShallow((s) => ({
       upscalePreset: s.pipelineConfig.upscalePreset || 'commercial',
       upscaleSmartSkip: s.pipelineConfig.upscaleSmartSkip !== false,
+      autoDeleteTitleCacheAfterExport: Boolean(
+        s.pipelineConfig.autoDeleteTitleCacheAfterExport
+      ),
+      updatePipelineConfig: s.updatePipelineConfig,
+      persistSettingsToBackend: s.persistSettingsToBackend,
     }))
   );
   const activePresetMeta = useMemo(
@@ -888,6 +899,28 @@ export default function BatchQueueModal({
                 Share series continuity across volumes of same profile
               </label>
             )}
+            <label
+              className="inline-flex items-center gap-1.5 cursor-pointer"
+              title="Automatically deletes each title's scoped temporary cache after verified export succeeds. Stops and preserves cache if export fails."
+            >
+              <input
+                type="checkbox"
+                checked={autoDeleteTitleCacheAfterExport}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  updatePipelineConfig({ autoDeleteTitleCacheAfterExport: next });
+                  persistSettingsToBackend().catch(() => {});
+                }}
+                disabled={isQueueRunning}
+                className="accent-[var(--color-accent)]"
+              />
+              <span>Auto-Delete Title Cache After Export</span>
+              {autoDeleteTitleCacheAfterExport && (
+                <span className="px-1.5 py-0.5 rounded bg-studio-accent/15 text-studio-accent font-mono text-[9px] font-semibold">
+                  ON
+                </span>
+              )}
+            </label>
           </div>
         </div>
 

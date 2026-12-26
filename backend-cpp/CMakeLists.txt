@@ -272,6 +272,8 @@ add_executable(VellumCore WIN32
     src/detector/math_det_ops.cpp
     src/detector/yolo_seg_backend.hpp
     src/detector/yolo_seg_backend.cpp
+    src/detector/ctd_neural_rescue.hpp
+    src/detector/ctd_neural_rescue.cpp
     src/detector/adaptive_tiler.hpp
     src/detector/adaptive_tiler.cpp
     src/detector/export_artifacts.hpp
@@ -430,6 +432,8 @@ add_executable(vellum_det_bench
     src/detector/math_det_ops.cpp
     src/detector/yolo_seg_backend.hpp
     src/detector/yolo_seg_backend.cpp
+    src/detector/ctd_neural_rescue.hpp
+    src/detector/ctd_neural_rescue.cpp
     src/detector/adaptive_tiler.hpp
     src/detector/adaptive_tiler.cpp
     src/detector/export_artifacts.hpp

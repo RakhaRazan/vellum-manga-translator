@@ -19,6 +19,7 @@
 #include "app_context.hpp"
 #include "detector/cv_geometry.hpp"
 #include "detector/geometry_postproc.hpp"
+#include "detector/yolo_seg_backend.hpp"
 #include "pipeline/ort_provider.hpp"
 #include "routes/routes_export.hpp"
 #include "routes/routes_pipeline.hpp"
@@ -1258,6 +1259,25 @@ int WINAPI WinMain(
 
     // Set fast PNG compression level once at startup (thread-safe across AsyncPngWriter & MVB v2)
     stbi_write_png_compression_level = 1;
+
+    // Prune orphan `./cache/exports/exp_*` directories left by prior crashed sessions
+    // (safe at startup because no export session is active yet; never touches `./cache/cuda_jit/`).
+    {
+        const fs::path exports_root = get_export_sessions_dir();
+        std::error_code exp_ec;
+        if (fs::is_directory(exports_root, exp_ec) && !exp_ec) {
+            for (const auto& entry : fs::directory_iterator(
+                     exports_root, fs::directory_options::skip_permission_denied, exp_ec)) {
+                if (exp_ec) break;
+                std::error_code d_ec;
+                if (!entry.is_directory(d_ec) || d_ec) continue;
+                const std::string name = util::path_to_utf8(entry.path().filename());
+                if (name.rfind("exp_", 0) == 0) {
+                    fs::remove_all(entry.path(), d_ec);
+                }
+            }
+        }
+    }
 
     httplib::Server server;
     server.set_read_timeout(300, 0);

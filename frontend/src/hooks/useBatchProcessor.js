@@ -15,6 +15,9 @@ import {
   getUpscaleJobStatus,
   controlUpscaleJob,
   unloadPipelineStage,
+  collectPageCacheImageIds,
+  revokePageBlobUrls,
+  purgeProjectCache,
 } from '../utils/pipelineApi.js';
 
 /**
@@ -166,6 +169,7 @@ export function useBatchProcessor({
         formData.append('target_lang', tgt);
         formData.append('translation_tone', cfg.translationTone || 'standard');
         formData.append('honorifics_policy', cfg.honorificsPolicy || 'keep');
+        formData.append('neural_borderless_rescue', cfg.neuralBorderlessRescue ? 'true' : 'false');
         formData.append('project_id', projectCacheIdRef.current);
         if (cfg.customInstructions && String(cfg.customInstructions).trim()) {
           formData.append('custom_instructions', String(cfg.customInstructions).trim());
@@ -432,6 +436,7 @@ export function useBatchProcessor({
           }
           formData.append('source_lang', src);
           formData.append('detector_precision', cfg.detectorPrecision || 'balanced');
+          formData.append('neural_borderless_rescue', cfg.neuralBorderlessRescue ? 'true' : 'false');
           formData.append('skip_blank_pages', cfg.skipBlankPages !== false ? 'true' : 'false');
 
           const resp = await fetchWithRetry(
@@ -538,6 +543,9 @@ export function useBatchProcessor({
           const ocrById = Object.fromEntries(
             (data.blocks || data.bubbles || []).map((b) => [b.id, b])
           );
+          const droppedRescueSet = new Set(
+            Array.isArray(data.dropped_neural_rescue_ids) ? data.dropped_neural_rescue_ids : []
+          );
           updatePage(
             pageId,
             (existing) => ({
@@ -545,19 +553,25 @@ export function useBatchProcessor({
               activeStage: null,
               error: null,
               sourceLang: src,
-              lowConfidenceOcrIds: Array.isArray(data.low_confidence_ocr_ids) ? data.low_confidence_ocr_ids : [],
-              blocks: (existing.blocks || []).map((b) => {
-                const hit = ocrById[b.id];
-                if (!hit) return b;
-                const text = hit.original_text ?? hit.source_text ?? b.original_text;
-                return {
-                  ...b,
-                  original_text: text,
-                  source_text: text,
-                  ocr_entropy: hit.ocr_entropy,
-                  low_ocr_confidence: Boolean(hit.low_ocr_confidence),
-                };
-              }),
+              lowConfidenceOcrIds: Array.isArray(data.low_confidence_ocr_ids)
+                ? data.low_confidence_ocr_ids.filter((id) => !droppedRescueSet.has(id))
+                : [],
+              blocks: (existing.blocks || [])
+                .filter((b) => !droppedRescueSet.has(b.id))
+                .map((b) => {
+                  const hit = ocrById[b.id];
+                  if (!hit) return b;
+                  const text = hit.original_text ?? hit.source_text ?? b.original_text;
+                  return {
+                    ...b,
+                    original_text: text,
+                    source_text: text,
+                    ocr_entropy: hit.ocr_entropy,
+                    low_ocr_confidence: Boolean(hit.low_ocr_confidence),
+                    ocr_gate_passed:
+                      hit.ocr_gate_passed !== undefined ? Boolean(hit.ocr_gate_passed) : b.ocr_gate_passed,
+                  };
+                }),
             }),
             { recordHistory: !batchOpts?.isBatch }
           );
@@ -580,6 +594,7 @@ export function useBatchProcessor({
             formData.append('mask_url', currentPage.maskUrl);
           }
           if (targetBlocks.length > 0) {
+            formData.append('source_lang', src);
             formData.append(
               'bboxes',
               JSON.stringify(targetBlocks.map((b) => b.bbox))
@@ -593,6 +608,11 @@ export function useBatchProcessor({
                   safe_bbox: b.safe_bbox || undefined,
                   room_polygon: b.room_polygon || undefined,
                   class_name: b.class_name || b.bubble_class || undefined,
+                  is_neural_rescue: Boolean(b.is_neural_rescue),
+                  ocr_gate_passed: b.ocr_gate_passed,
+                  original_text: b.original_text ?? b.source_text ?? undefined,
+                  ocr_entropy: b.ocr_entropy,
+                  low_ocr_confidence: Boolean(b.low_ocr_confidence),
                 }))
               )
             );
@@ -1129,6 +1149,7 @@ export function useBatchProcessor({
                             polygon: b.polygon || [],
                             confidence: b.confidence ?? 1.0,
                             text_direction: b.text_direction || 'horizontal',
+                            is_neural_rescue: Boolean(b.is_neural_rescue),
                           })),
                         });
                       }
@@ -1154,21 +1175,32 @@ export function useBatchProcessor({
                             for (let gi = 0; gi < batchPageIds.length; gi += 1) {
                               const pid = batchPageIds[gi];
                               const resBlocks = Array.isArray(results[gi]?.blocks) ? results[gi].blocks : [];
+                              const droppedSet = new Set(
+                                Array.isArray(results[gi]?.dropped_neural_rescue_ids)
+                                  ? results[gi].dropped_neural_rescue_ids
+                                  : []
+                              );
                               const byId = new Map(resBlocks.map((b) => [b.id, b]));
                               const latestPg = useEditorStore.getState().pages.find((p) => p.id === pid);
                               if (!latestPg) continue;
-                              const updatedBlocks = (latestPg.blocks || []).map((b) => {
-                                const hit = byId.get(b.id);
-                                if (!hit) return b;
-                                const txt = hit.original_text || hit.source_text || '';
-                                return {
-                                  ...b,
-                                  original_text: txt,
-                                  source_text: txt,
-                                  ocr_entropy: hit.ocr_entropy ?? b.ocr_entropy,
-                                  low_ocr_confidence: Boolean(hit.low_ocr_confidence),
-                                };
-                              });
+                              const updatedBlocks = (latestPg.blocks || [])
+                                .filter((b) => !droppedSet.has(b.id))
+                                .map((b) => {
+                                  const hit = byId.get(b.id);
+                                  if (!hit) return b;
+                                  const txt = hit.original_text || hit.source_text || '';
+                                  return {
+                                    ...b,
+                                    original_text: txt,
+                                    source_text: txt,
+                                    ocr_entropy: hit.ocr_entropy ?? b.ocr_entropy,
+                                    low_ocr_confidence: Boolean(hit.low_ocr_confidence),
+                                    ocr_gate_passed:
+                                      hit.ocr_gate_passed !== undefined
+                                        ? Boolean(hit.ocr_gate_passed)
+                                        : b.ocr_gate_passed,
+                                  };
+                                });
                               useEditorStore.getState().updatePage(pid, {
                                 blocks: updatedBlocks,
                                 stageStatus: { ...(latestPg.stageStatus || {}), ocr: 'done' },
@@ -2168,6 +2200,8 @@ export function useBatchProcessor({
         const cfg = useEditorStore.getState().pipelineConfig;
         const sep = targetDir.includes('\\') ? '\\' : '/';
         const cleanDir = targetDir.replace(/[\\/]+$/, '');
+        let upscaleExportFailed = false;
+        let upscaleFailReason = '';
 
         try {
           for (let i = 0; i < snapshotItems.length; i += 1) {
@@ -2255,7 +2289,14 @@ export function useBatchProcessor({
               }
               activeUpscaleJobIdRef.current = null;
 
-              if (finalStatus?.status === 'done') {
+              if (finalStatus?.status === 'done' && Number(finalStatus?.output_bytes || 0) > 0) {
+                if (typeof item.previewUrl === 'string' && item.previewUrl.startsWith('blob:')) {
+                  try {
+                    URL.revokeObjectURL(item.previewUrl);
+                  } catch {
+                    // ignore
+                  }
+                }
                 setQueueItems((prev) =>
                   prev.map((q) =>
                     q.id === item.id
@@ -2285,17 +2326,29 @@ export function useBatchProcessor({
                 );
                 break;
               } else {
-                throw new Error(finalStatus?.error || 'Upscale job failed');
+                throw new Error(
+                  finalStatus?.error ||
+                    (finalStatus?.status === 'done'
+                      ? 'Upscale export verification failed: output file is empty.'
+                      : 'Upscale job failed')
+                );
               }
             } catch (err) {
               activeUpscaleJobIdRef.current = null;
+              upscaleExportFailed = true;
+              upscaleFailReason = err?.message || String(err);
               setQueueItems((prev) =>
                 prev.map((q) =>
                   q.id === item.id
-                    ? { ...q, status: 'error', progressText: 'Error', error: err?.message || String(err) }
+                    ? { ...q, status: 'error', progressText: 'Export Failed', error: upscaleFailReason }
                     : q
                 )
               );
+              setStatusBanner({
+                type: 'error',
+                message: `Batch Upscale stopped on "${item.name}": ${upscaleFailReason}`,
+              });
+              break;
             }
           }
         } finally {
@@ -2312,6 +2365,12 @@ export function useBatchProcessor({
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ state: 'none' }),
           }).catch(() => {});
+          if (upscaleExportFailed && upscaleFailReason) {
+            setStatusBanner({
+              type: 'error',
+              message: `Batch Upscale stopped on export failure: ${upscaleFailReason}`,
+            });
+          }
         }
         return;
       }
@@ -2369,6 +2428,8 @@ export function useBatchProcessor({
       };
 
       let completedTitles = 0;
+      let batchExportFailed = false;
+      let batchExportFailReason = '';
 
       try {
         for (let qIdx = 0; qIdx < snapshotItems.length; qIdx += 1) {
@@ -2417,6 +2478,9 @@ export function useBatchProcessor({
             }
           }
 
+          let inExportPhase = false;
+          let titleExportVerified = false;
+          let titleScopedPurged = false;
           try {
             if (isUpscaleOnly) {
               const curCfg = useEditorStore.getState().pipelineConfig;
@@ -2658,6 +2722,7 @@ export function useBatchProcessor({
             });
 
             if (isAutoExport) {
+              inExportPhase = true;
               updateQueueRow(item.id, {
                 status: 'exporting',
                 progressText: `Exporting (${formats.join('+').toUpperCase()})…`,
@@ -2665,13 +2730,14 @@ export function useBatchProcessor({
               if (!canvasRef.current?.exportArchive) {
                 throw new Error('Canvas archive exporter is not ready');
               }
+              let lastExportSessionId = '';
               for (const ext of formats) {
                 const outFilename = formatBatchExportFilename(
                   queueFilenamePattern,
                   cleanStem,
                   ext
                 );
-                await canvasRef.current.exportArchive(pinnedPages, ext, {
+                const expRes = await canvasRef.current.exportArchive(pinnedPages, ext, {
                   filename: cleanStem,
                   imageFormat: 'png',
                   quality: 0.98,
@@ -2680,15 +2746,50 @@ export function useBatchProcessor({
                   overwrite: false,
                   silent: true,
                 });
+                if (!expRes || expRes.ok === false || !expRes.savedPath || Number(expRes.sizeBytes || 0) <= 0) {
+                  throw new Error(`Export verification failed for ${outFilename} (missing or empty output file).`);
+                }
+                if (expRes.sessionId) lastExportSessionId = expRes.sessionId;
                 existingOutNames.add(outFilename.toLowerCase());
               }
+              titleExportVerified = true;
               completedTitles += 1;
+
+              const shouldAutoDelete = Boolean(
+                useEditorStore.getState().pipelineConfig.autoDeleteTitleCacheAfterExport
+              );
+              let freedSuffix = '';
+              if (shouldAutoDelete || queuePurgeCache) {
+                try {
+                  const titleImageIds = collectPageCacheImageIds([
+                    ...rawImportedPages,
+                    ...pinnedPages,
+                  ]);
+                  const purgeRes = await purgeProjectCache(
+                    {
+                      projectId: itemPid,
+                      imageIds: titleImageIds,
+                      clearAutosave: true,
+                      keepConversation: Boolean(useSharedSeries),
+                      exportSessionId: lastExportSessionId,
+                    },
+                    { apiBaseUrl }
+                  );
+                  revokePageBlobUrls(pinnedPages);
+                  titleScopedPurged = true;
+                  const freedMb = (Number(purgeRes?.freedBytes || 0) / (1024 * 1024)).toFixed(1);
+                  freedSuffix = ` · ${freedMb} MB freed`;
+                } catch {
+                  // non-fatal cleanup error after verified export
+                }
+              }
+
               updateQueueRow(item.id, {
                 projectId: itemPid,
                 pageCount: pinnedPages.length,
                 status: 'done',
                 exportStatus: 'Exported',
-                progressText: `Exported (${pinnedPages.length}p)`,
+                progressText: `Exported (${pinnedPages.length}p)${freedSuffix}`,
               });
             } else {
               completedTitles += 1;
@@ -2705,24 +2806,29 @@ export function useBatchProcessor({
               updateQueueRow(item.id, { status: 'queued', progressText: 'Stopped' });
               break;
             }
+            const errMsg = err?.message || 'Queue item failed';
             updateQueueRow(item.id, {
               status: 'error',
-              progressText: 'Error',
-              error: err?.message || 'Queue item failed',
+              progressText: inExportPhase ? 'Export Failed' : 'Error',
+              error: errMsg,
             });
+            if (inExportPhase) {
+              batchExportFailed = true;
+              batchExportFailReason = `${item.name}: ${errMsg}`;
+              break;
+            }
           } finally {
             activeQueueItemIdRef.current = null;
             activeQueueItemMetaRef.current = null;
-            if (!useSharedSeries) {
+            if (!useSharedSeries && !titleScopedPurged && !batchExportFailed) {
               await fetch(`${apiBaseUrl}/api/conversation/${encodeURIComponent(convPid)}`, {
                 method: 'DELETE',
               }).catch(() => {});
             }
-            // Await cache clear strictly AFTER export finishes (Auto-Export mode only) so it never races the next title's import
-            if (isAutoExport && queuePurgeCache) {
-              await fetch(`${apiBaseUrl}/api/cache/clear`, { method: 'POST' }).catch(() => {});
+            if (!batchExportFailed || !inExportPhase) {
+              replaceProjectState({ pages: [], activePageId: null });
             }
-            replaceProjectState({ pages: [], activePageId: null });
+            void titleExportVerified;
           }
         }
       } finally {
@@ -2743,11 +2849,13 @@ export function useBatchProcessor({
           body: JSON.stringify({ state: 'none', value: 0, max: 100 }),
         }).catch(() => {});
         setStatusBanner({
-          type: queueCancelRef.current ? 'warning' : 'success',
-          message: queueCancelRef.current
-            ? `Batch Series Queue stopped (${completedTitles}/${snapshotItems.length} completed).`
-            : isAutoExport
-              ? `Batch Series Queue finished (${completedTitles}/${snapshotItems.length} exported to ${targetDir}).`
+          type: batchExportFailed ? 'error' : queueCancelRef.current ? 'warning' : 'success',
+          message: batchExportFailed
+            ? `Batch Series Queue stopped on export failure (${batchExportFailReason}). Title cache preserved.`
+            : queueCancelRef.current
+              ? `Batch Series Queue stopped (${completedTitles}/${snapshotItems.length} completed).`
+              : isAutoExport
+                ? `Batch Series Queue finished (${completedTitles}/${snapshotItems.length} exported to ${targetDir}).`
               : `Batch Series Queue finished (${completedTitles}/${snapshotItems.length} ready to edit).`,
         });
       }

@@ -36,6 +36,16 @@ struct ExportSessionMvb {
 };
 std::mutex g_session_mvb_mutex;
 std::unordered_map<std::string, ExportSessionMvb> g_session_mvb;
+
+size_t compute_max_stem_utf16(const fs::path& dest_dir, const std::string& ext_no_dot) {
+    const size_t dir_len = dest_dir.wstring().size();
+    const size_t ext_len = ext_no_dot.empty() ? 0 : (1 + util::utf8_to_wide(ext_no_dot).size());
+    const size_t max_by_ntfs = (ext_len < 240) ? (240 - ext_len) : 32;
+    const size_t max_by_path = (dir_len + 1 + ext_len + 32 <= 255)
+        ? (255 - dir_len - 1 - ext_len)
+        : 32;
+    return std::min(max_by_ntfs, max_by_path);
+}
 }  // namespace
 
 void register_export_routes(httplib::Server& server, AppContext& ctx) {
@@ -391,18 +401,24 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
             if (!output_dir.empty()) {
                 const fs::path dest_dir(util::utf8_to_wide(output_dir));
                 std::error_code dir_ec;
-                fs::create_directories(dest_dir, dir_ec);
+                fs::create_directories(util::to_win32_extended_path(dest_dir), dir_ec);
                 if (dir_ec) {
                     send_json(res, {{"detail", "Failed to create output_dir: " + dir_ec.message()}}, 500);
                     return;
                 }
-                fs::path dest_path = dest_dir / util::utf8_to_wide(download_name);
+                const size_t max_stem_utf16 = compute_max_stem_utf16(dest_dir, out_ext);
+                const std::string disk_name = sanitize_export_filename(
+                    output_filename_opt.has_value() ? output_filename_opt : export_name,
+                    out_ext,
+                    is_zip ? "vellum_psd" : "comic_page",
+                    max_stem_utf16);
+                fs::path dest_path = dest_dir / util::utf8_to_wide(disk_name);
                 if (!overwrite) {
                     const fs::path stem = dest_path.stem();
                     const fs::path ext = dest_path.extension();
                     int suffix_num = 1;
                     std::error_code ex_ec;
-                    while (fs::exists(dest_path, ex_ec) && !ex_ec && suffix_num < 10000) {
+                    while (fs::exists(util::to_win32_extended_path(dest_path), ex_ec) && !ex_ec && suffix_num < 10000) {
                         dest_path = dest_dir / (stem.wstring() + L"_" + std::to_wstring(suffix_num) + ext.wstring());
                         ++suffix_num;
                     }
@@ -412,12 +428,22 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
                     send_json(res, {{"detail", "Failed to write PSD export to disk: " + write_err}}, 500);
                     return;
                 }
+                const fs::path ext_dest = util::to_win32_extended_path(dest_path);
+                std::error_code ver_ec;
+                const uint64_t verified_size =
+                    (fs::is_regular_file(ext_dest, ver_ec) && !ver_ec)
+                    ? static_cast<uint64_t>(fs::file_size(ext_dest, ver_ec))
+                    : 0ULL;
+                if (ver_ec || verified_size == 0) {
+                    send_json(res, {{"detail", "PSD export verification failed: output file missing or empty on disk."}}, 500);
+                    return;
+                }
                 send_json(res, {
                     {"ok", true},
                     {"status", "ok"},
                     {"saved_path", util::path_to_utf8(dest_path)},
                     {"filename", util::path_to_utf8(dest_path.filename())},
-                    {"size_bytes", final_bytes.size()},
+                    {"size_bytes", verified_size},
                     {"page_count", page_psds.size()},
                     {"is_zip", is_zip},
                 });
@@ -472,7 +498,7 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
 
         const fs::path dest_dir(util::utf8_to_wide(output_dir));
         std::error_code dir_ec;
-        fs::create_directories(dest_dir, dir_ec);
+        fs::create_directories(util::to_win32_extended_path(dest_dir), dir_ec);
         if (dir_ec) {
             send_json(res, {{"detail", "Failed to create output_dir: " + dir_ec.message()}}, 500);
             return;
@@ -483,14 +509,15 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
             ext = util::to_lower_ascii(raw_filename.substr(dot + 1));
             stem_only = raw_filename.substr(0, dot);
         }
-        const std::string safe_name = sanitize_export_filename(stem_only, ext, "comic_page");
+        const size_t max_stem_utf16 = compute_max_stem_utf16(dest_dir, ext);
+        const std::string safe_name = sanitize_export_filename(stem_only, ext, "comic_page", max_stem_utf16);
         fs::path dest_path = dest_dir / util::utf8_to_wide(safe_name);
         if (!overwrite) {
             const fs::path stem = dest_path.stem();
             const fs::path ext_p = dest_path.extension();
             int suffix_num = 1;
             std::error_code ex_ec;
-            while (fs::exists(dest_path, ex_ec) && !ex_ec && suffix_num < 10000) {
+            while (fs::exists(util::to_win32_extended_path(dest_path), ex_ec) && !ex_ec && suffix_num < 10000) {
                 dest_path = dest_dir / (stem.wstring() + L"_" + std::to_wstring(suffix_num) + ext_p.wstring());
                 ++suffix_num;
             }
@@ -501,11 +528,21 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
             send_json(res, {{"detail", "Failed to save file to disk: " + write_err}}, 500);
             return;
         }
+        const fs::path ext_dest = util::to_win32_extended_path(dest_path);
+        std::error_code ver_ec;
+        const uint64_t verified_size =
+            (fs::is_regular_file(ext_dest, ver_ec) && !ver_ec)
+            ? static_cast<uint64_t>(fs::file_size(ext_dest, ver_ec))
+            : 0ULL;
+        if (ver_ec || verified_size == 0) {
+            send_json(res, {{"detail", "Export verification failed: saved file is missing or empty on disk."}}, 500);
+            return;
+        }
         send_json(res, {
             {"ok", true},
             {"saved_path", util::path_to_utf8(dest_path)},
             {"filename", util::path_to_utf8(dest_path.filename())},
-            {"size_bytes", upload.content.size()},
+            {"size_bytes", verified_size},
         });
     });
 
@@ -829,6 +866,15 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
                     return;
                 }
 
+                // Phase 1 cleanup: immediately remove intermediate `p_*.img` staging files
+                // now that `output.pdf` / `output.cbz` is finalized and verified on disk.
+                for (const auto& page_entry : ordered_pages) {
+                    if (!page_entry.file_path.empty()) {
+                        std::error_code rm_ec;
+                        fs::remove(page_entry.file_path, rm_ec);
+                    }
+                }
+
                 st.mvb_controller.reset();
                 st.mvb_mutex.reset();
 
@@ -859,53 +905,63 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
                 if (!output_dir_str.empty()) {
                     const fs::path dest_dir(util::utf8_to_wide(output_dir_str));
                     std::error_code dir_ec;
-                    fs::create_directories(dest_dir, dir_ec);
+                    fs::create_directories(util::to_win32_extended_path(dest_dir), dir_ec);
                     if (dir_ec) {
                         cleanup_dir();
                         send_json(res, {{"detail", "Failed to create output_dir: " + dir_ec.message()}}, 500);
                         return;
                     }
-                    const std::string base_name = output_filename_opt.has_value()
-                        ? sanitize_export_filename(output_filename_opt, st.format)
-                        : download_name;
+                    const size_t max_stem_utf16 = compute_max_stem_utf16(dest_dir, st.format);
+                    const std::string base_name = sanitize_export_filename(
+                        output_filename_opt.has_value() ? output_filename_opt : st.export_name,
+                        st.format,
+                        "translated_comic",
+                        max_stem_utf16);
                     fs::path dest_path = dest_dir / util::utf8_to_wide(base_name);
                     if (!overwrite) {
                         const fs::path stem = dest_path.stem();
                         const fs::path ext = dest_path.extension();
                         int suffix_num = 1;
                         std::error_code ex_ec;
-                        while (fs::exists(dest_path, ex_ec) && !ex_ec && suffix_num < 10000) {
+                        while (fs::exists(util::to_win32_extended_path(dest_path), ex_ec) && !ex_ec && suffix_num < 10000) {
                             dest_path = dest_dir / (stem.wstring() + L"_" + std::to_wstring(suffix_num) + ext.wstring());
                             ++suffix_num;
                         }
                     }
                     std::error_code cp_ec;
-                    fs::copy_file(out_file, dest_path, fs::copy_options::overwrite_existing, cp_ec);
+                    const fs::path ext_dest = util::to_win32_extended_path(dest_path);
+                    fs::copy_file(
+                        util::to_win32_extended_path(out_file),
+                        ext_dest,
+                        fs::copy_options::overwrite_existing,
+                        cp_ec);
                     if (cp_ec) {
                         cleanup_dir();
                         send_json(res, {{"detail", "Failed to write finalized export to output_dir: " + cp_ec.message()}}, 500);
                         return;
                     }
-
-                    CompletedExportState done;
-                    done.file_path = out_file;
-                    done.session_dir = st.session_dir;
-                    done.download_name = util::path_to_utf8(dest_path.filename());
-                    done.mime_type = mime;
-                    done.file_size = file_size;
-                    done.page_count = ordered_pages.size();
-                    {
-                        std::lock_guard<std::mutex> lock(ctx.export_sessions_mutex);
-                        ctx.completed_exports[sid] = std::move(done);
+                    std::error_code ver_ec;
+                    const uint64_t verified_size =
+                        (fs::is_regular_file(ext_dest, ver_ec) && !ver_ec)
+                        ? static_cast<uint64_t>(fs::file_size(ext_dest, ver_ec))
+                        : 0ULL;
+                    if (ver_ec || verified_size == 0) {
+                        cleanup_dir();
+                        send_json(res, {{"detail", "Export verification failed: finalized archive is missing or empty on disk."}}, 500);
+                        return;
                     }
+
+                    // Phase 2 cleanup: destination file is verified on disk (`size > 0`),
+                    // so immediately remove the entire `./cache/exports/exp_<id>/` folder
+                    // and avoid retaining a stale `completed_exports` entry in RAM.
+                    cleanup_dir();
                     send_json(res, {
                         {"ok", true},
                         {"status", "ok"},
                         {"session_id", sid},
                         {"saved_path", util::path_to_utf8(dest_path)},
-                        {"download_url", "/api/export/session/" + sid + "/download"},
                         {"filename", util::path_to_utf8(dest_path.filename())},
-                        {"size_bytes", file_size},
+                        {"size_bytes", verified_size},
                         {"page_count", ordered_pages.size()},
                         {"mvb_stats", mvb_stats.to_json()},
                     });
@@ -1427,9 +1483,27 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
             reading_direction = (src_lang == "ko" || src_lang == "zh") ? "ltr" : "rtl";
         }
 
+        const fs::path raw_dst_path(util::utf8_to_wide(output_path_str));
+        const fs::path dst_dir = raw_dst_path.parent_path();
+        std::string dst_ext = util::to_lower_ascii(util::path_to_utf8(raw_dst_path.extension()));
+        if (!dst_ext.empty() && dst_ext.front() == '.') {
+            dst_ext.erase(dst_ext.begin());
+        }
+        if (dst_ext.empty()) {
+            dst_ext = "cbz";
+        }
+        const std::string raw_dst_stem = util::path_to_utf8(raw_dst_path.stem());
+        const size_t max_stem_utf16 = compute_max_stem_utf16(dst_dir, dst_ext);
+        const std::string safe_dst_name = sanitize_export_filename(
+            raw_dst_stem, dst_ext, "upscaled_comic", max_stem_utf16);
+        const fs::path safe_dst_path = dst_dir.empty()
+            ? fs::path(util::utf8_to_wide(safe_dst_name))
+            : (dst_dir / util::utf8_to_wide(safe_dst_name));
+        const std::string safe_output_path_str = util::path_to_utf8(safe_dst_path);
+
         auto job = std::make_shared<AppContext::UpscaleArchiveJob>();
         job->id = "upjob_" + util::generate_uuid_hex().substr(0, 12);
-        job->output_path = output_path_str;
+        job->output_path = safe_output_path_str;
         job->actual_format = actual_format;
 
         {
@@ -1437,14 +1511,15 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
             ctx.upscale_jobs[job->id] = job;
         }
 
-        job->worker = std::thread([&ctx, job, input_path_str, output_path_str, opts, actual_format, quality, auto_grayscale, split_spreads, join_spreads, target_volume_mb, reading_direction]() {
+        job->worker = std::thread([&ctx, job, input_path_str, output_path_str = safe_output_path_str, opts, actual_format, quality, auto_grayscale, split_spreads, join_spreads, target_volume_mb, reading_direction]() {
             const auto t_start = std::chrono::steady_clock::now();
             try {
                 const fs::path src_path(util::utf8_to_wide(input_path_str));
                 const fs::path dst_path(util::utf8_to_wide(output_path_str));
+                const fs::path ext_dst_path = util::to_win32_extended_path(dst_path);
                 std::error_code ec;
                 if (dst_path.has_parent_path()) {
-                    fs::create_directories(dst_path.parent_path(), ec);
+                    fs::create_directories(util::to_win32_extended_path(dst_path.parent_path()), ec);
                 }
 
                 struct SourceEntry {
@@ -1482,7 +1557,7 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
                     ~ZipWriterGuard() { abort_and_close(); }
                 };
 
-                const fs::path part_path = fs::path(dst_path.wstring() + L".part");
+                const fs::path part_path = util::to_win32_extended_path(fs::path(dst_path.wstring() + L".part"));
                 struct PartFileCleanup {
                     fs::path path;
                     bool active = true;
@@ -1714,15 +1789,19 @@ void register_export_routes(httplib::Server& server, AppContext& ctx) {
                     throw std::runtime_error("Failed to finalize ZIP64 output archive.");
                 }
 
-                if (!MoveFileExW(part_path.c_str(), dst_path.c_str(),
+                if (!MoveFileExW(part_path.c_str(), ext_dst_path.c_str(),
                                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
                     throw std::runtime_error("Failed to atomically move completed archive to destination.");
                 }
                 part_cleanup.active = false;
 
                 std::error_code sz_ec;
-                const uint64_t out_sz = fs::file_size(dst_path, sz_ec);
-                const uint64_t final_bytes = sz_ec ? 0ULL : out_sz;
+                const bool exists_ok = fs::is_regular_file(ext_dst_path, sz_ec) && !sz_ec;
+                const uint64_t out_sz = exists_ok ? static_cast<uint64_t>(fs::file_size(ext_dst_path, sz_ec)) : 0ULL;
+                if (!exists_ok || sz_ec || out_sz == 0) {
+                    throw std::runtime_error("Export verification failed: upscaled archive is missing or empty on disk.");
+                }
+                const uint64_t final_bytes = out_sz;
                 {
                     std::lock_guard<std::mutex> mlk(g_upscale_mvb_mutex);
                     g_upscale_mvb_stats[job->id] = mvb.finalize_stats(final_bytes);

@@ -1,5 +1,6 @@
 #include "routes_pipeline.hpp"
 #include "../detector/adaptive_tiler.hpp"
+#include "../detector/ctd_neural_rescue.hpp"
 #include "../detector/cv_geometry.hpp"
 #include "../detector/cv_typography.hpp"
 #include "../detector/export_artifacts.hpp"
@@ -28,6 +29,94 @@
 #include <vector>
 
 namespace mangaflow::routes {
+
+namespace {
+
+// Lazy-loaded ComicTextDetector Neural Borderless Rescue helper.
+// ZERO overhead when disabled: NEVER resolves or loads CTD weights when neural_borderless_rescue == false.
+void run_lazy_ctd_neural_rescue(
+    AppContext& ctx,
+    vellum::detector::PageDetectionResult& det_res,
+    const uint8_t* rgb_ptr,
+    int img_w,
+    int img_h,
+    const vellum::detector::DetectorConfig& v2_cfg,
+    const pipeline::DetectionOptions& base_opts,
+    bool keep_alive,
+    std::string& out_status,
+    size_t& out_added) {
+    out_added = 0;
+    if (!v2_cfg.neural_borderless_rescue ||
+        v2_cfg.backend != vellum::detector::BackendType::Yolo11Seg ||
+        !ctx.detector || !rgb_ptr || img_w <= 0 || img_h <= 0) {
+        out_status = "off";
+        return;
+    }
+    const auto resolved_ctd = ctx.model_manager->resolve_detector_model("comic-text-detector", false);
+    if (!resolved_ctd.has_value()) {
+        out_status = "model_missing";
+        std::fprintf(stderr, "[NEURAL-RESCUE] CTD model missing (expected ./models/comic-text-detector/comictextdetector.pt.onnx); skipping borderless rescue cleanly.\n");
+        return;
+    }
+    try {
+        pipeline::DetectionOptions ctd_opts = base_opts;
+        ctd_opts.detection_model = "comic-text-detector";
+        ctd_opts.detector_backend = "ctd";
+        ctd_opts.allow_model_fallback = false;
+        ctd_opts.auto_unload = !keep_alive;
+        ctd_opts.dilate_kernel_size = 1;  // Preserve CTD's tight pixel-level text segmentation mask
+        ctd_opts.box_padding = 4;
+        ctd_opts.enable_cv_style_detect = false;
+        ctd_opts.text_threshold = std::nullopt;
+        ctd_opts.conf_threshold = std::nullopt;
+        ctd_opts.ctd_default_conf_threshold =
+            v2_cfg.class_thresholds[static_cast<size_t>(vellum::detector::ClassId::BorderlessDialogue)];
+        const auto ctd_res = ctx.detector->detect_rgb(rgb_ptr, img_w, img_h, ctd_opts);
+
+        std::vector<vellum::detector::CtdRawBox> ctd_boxes;
+        ctd_boxes.reserve(ctd_res.bubbles.size());
+        for (const auto& cb : ctd_res.bubbles) {
+            vellum::detector::BBox b{
+                static_cast<float>(cb.bbox[0]),
+                static_cast<float>(cb.bbox[1]),
+                static_cast<float>(cb.bbox[2]),
+                static_cast<float>(cb.bbox[3])};
+            if (!b.is_valid()) continue;
+            vellum::detector::BBox sb{
+                static_cast<float>(cb.safe_bbox[0]),
+                static_cast<float>(cb.safe_bbox[1]),
+                static_cast<float>(cb.safe_bbox[2]),
+                static_cast<float>(cb.safe_bbox[3])};
+            ctd_boxes.push_back(vellum::detector::CtdRawBox{b, sb.is_valid() ? sb : b, cb.confidence});
+        }
+        out_added = vellum::detector::fuseCtdBorderlessRescue(
+            det_res, ctd_boxes, ctd_res.mask, rgb_ptr, img_w, img_h, v2_cfg);
+        out_status = "active";
+        std::fprintf(stderr, "[NEURAL-RESCUE] CTD ran (%s): raw_ctd=%zu rescued_borderless=%zu\n",
+                     ctd_res.execution_provider.c_str(), ctd_boxes.size(), out_added);
+    } catch (const std::exception& ex) {
+        out_status = "error";
+        std::fprintf(stderr, "[NEURAL-RESCUE] CTD rescue failed cleanly (fallback to pure YOLO): %s\n", ex.what());
+    } catch (...) {
+        out_status = "error";
+    }
+}
+
+std::unordered_set<std::string> parse_neural_rescue_ids(const std::string& raw_boxes_json) {
+    std::unordered_set<std::string> ids;
+    const json parsed = json::parse(raw_boxes_json, nullptr, false);
+    if (!parsed.is_array()) return ids;
+    for (const auto& entry : parsed) {
+        if (!entry.is_object()) continue;
+        if (entry.value("is_neural_rescue", false)) {
+            const std::string bid = entry.value("id", std::string(""));
+            if (!bid.empty()) ids.insert(bid);
+        }
+    }
+    return ids;
+}
+
+}  // namespace
 
 void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
     // Stage 1: Text & Layout Detection (`POST /api/stage/detect`, `/api/pipeline/detect`)
@@ -442,6 +531,13 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             v2_cfg.enable_cv_style_detect = current_settings.value("enable_cv_style_detect", true);
             v2_cfg.enable_waist_cut = current_settings.value("enable_waist_cut", true);
             v2_cfg.auto_deskew_scans = current_settings.value("auto_deskew_scans", false);
+            bool neural_borderless_rescue = current_settings.value("neural_borderless_rescue", false);
+            if (req.form.has_field("neural_borderless_rescue")) {
+                neural_borderless_rescue = parse_bool_param(req.form.get_field("neural_borderless_rescue"), neural_borderless_rescue);
+            } else if (req.has_param("neural_borderless_rescue")) {
+                neural_borderless_rescue = parse_bool_param(req.get_param_value("neural_borderless_rescue"), neural_borderless_rescue);
+            }
+            v2_cfg.neural_borderless_rescue = neural_borderless_rescue;
             v2_cfg.precision = vellum::detector::parse_detector_precision(detector_precision);
             int extreme_sensitivity = std::clamp(current_settings.value("extreme_balloon_sensitivity", 50), 0, 100);
             if (req.form.has_field("extreme_balloon_sensitivity")) {
@@ -489,6 +585,8 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
 
             ctx.cancel_pending_unload();
             vellum::detector::PageDetectionResult v2_res;
+            std::string neural_rescue_status = "off";
+            size_t neural_rescue_added = 0;
             {
                 std::lock_guard<std::mutex> lock(ctx.inference_mutex);
                 const uint64_t vram_tight_mb = keep_hint.keep_alive.value_or(false) ? 1280ULL : 2560ULL;
@@ -513,645 +611,18 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                 const double det_run_ms = std::chrono::duration<double, std::milli>(t_run1 - t_run0).count();
                 std::fprintf(stderr, "[STAGE-TIMING] stage=detect load_ms=%.1f run_ms=%.1f\n", det_load_ms, det_run_ms);
 
-                // Active Hybrid Fusion (YOLO11m-Seg + ComicTextDetector):
-                // Whenever comictextdetector.pt.onnx exists and detector_precision != "fast",
-                // run ComicTextDetector alongside YOLO11m-Seg on EVERY page for:
-                //   1) Dual-Threshold Whisper/Cloud Rescue (0.12 <= conf < 0.25 confirmed by CTD IoA >= 0.35)
-                //   2) Multi-Cluster Waist-Cutting (split merged masks enclosing >= 2 distinct CTD clusters)
-                //   3) Unmatched Extreme-Balloon Rescue (NarrationBox / SpeechBubble / BorderlessDialogue)
-                //      with artistic SFX suppression (SfxIgnore overlap >= 0.45 or multi-angle stroke scatter).
-                const bool ctd_installed =
-                    ctx.model_manager->resolve_detector_model("comic-text-detector", false).has_value();
-                // 0 (Off): standard YOLO11m-Seg only (no CTD fusion).
-                // >= 50 (Balanced+): Active Hybrid Fusion (YOLO11m-Seg + ComicTextDetector) on every page.
-                const bool run_active_hybrid =
-                    (target_backend == vellum::detector::BackendType::Yolo11Seg) &&
-                    ctx.detector && ctd_installed &&
-                    (v2_cfg.extreme_balloon_sensitivity >= 50);
-
-                if (run_active_hybrid) {
-                    try {
-                        pipeline::DetectionOptions ctd_opts = opts;
-                        ctd_opts.detection_model = "comic-text-detector";
-                        ctd_opts.detector_backend = "ctd";
-                        ctd_opts.allow_model_fallback = false;
-                        ctd_opts.auto_unload = !keep_hint.keep_alive.value_or(false);
-                        const auto ctd_res = ctx.detector->detect_rgb(rgb_ptr, img_w, img_h, ctd_opts);
-
-                        auto lumaAt = [rgb_ptr, img_w, img_h](int x, int y) noexcept -> int {
-                            const int cx = std::clamp(x, 0, img_w - 1);
-                            const int cy = std::clamp(y, 0, img_h - 1);
-                            const size_t off = (static_cast<size_t>(cy) * static_cast<size_t>(img_w) +
-                                                static_cast<size_t>(cx)) * 3ULL;
-                            return (77 * static_cast<int>(rgb_ptr[off]) +
-                                    150 * static_cast<int>(rgb_ptr[off + 1]) +
-                                    29 * static_cast<int>(rgb_ptr[off + 2])) >> 8;
-                        };
-
-                        auto boxIoU = [](const vellum::detector::BBox& a, const vellum::detector::BBox& b) noexcept -> float {
-                            const float ix1 = std::max(a.x1, b.x1);
-                            const float iy1 = std::max(a.y1, b.y1);
-                            const float ix2 = std::min(a.x2, b.x2);
-                            const float iy2 = std::min(a.y2, b.y2);
-                            if (ix2 <= ix1 || iy2 <= iy1) return 0.0f;
-                            const float inter = (ix2 - ix1) * (iy2 - iy1);
-                            return inter / std::max(1.0f, a.area() + b.area() - inter);
-                        };
-
-                        auto boxIoA = [](const vellum::detector::BBox& inner, const vellum::detector::BBox& outer) noexcept -> float {
-                            const float ix1 = std::max(inner.x1, outer.x1);
-                            const float iy1 = std::max(inner.y1, outer.y1);
-                            const float ix2 = std::min(inner.x2, outer.x2);
-                            const float iy2 = std::min(inner.y2, outer.y2);
-                            if (ix2 <= ix1 || iy2 <= iy1) return 0.0f;
-                            return ((ix2 - ix1) * (iy2 - iy1)) / std::max(1.0f, inner.area());
-                        };
-
-                        // Collect valid CTD text boxes
-                        struct CtdBoxInfo {
-                            vellum::detector::BBox bbox;
-                            vellum::detector::BBox safe_bbox;
-                            float confidence = 0.0f;
-                        };
-                        std::vector<CtdBoxInfo> ctd_boxes;
-                        ctd_boxes.reserve(ctd_res.bubbles.size());
-                        for (const auto& cb : ctd_res.bubbles) {
-                            vellum::detector::BBox b{
-                                static_cast<float>(cb.bbox[0]),
-                                static_cast<float>(cb.bbox[1]),
-                                static_cast<float>(cb.bbox[2]),
-                                static_cast<float>(cb.bbox[3])};
-                            if (!b.is_valid() || b.width() < 10.0f || b.height() < 10.0f) continue;
-                            vellum::detector::BBox sb{
-                                static_cast<float>(cb.safe_bbox[0]),
-                                static_cast<float>(cb.safe_bbox[1]),
-                                static_cast<float>(cb.safe_bbox[2]),
-                                static_cast<float>(cb.safe_bbox[3])};
-                            ctd_boxes.push_back(CtdBoxInfo{b, sb.is_valid() ? sb : b, cb.confidence});
-                        }
-
-                        bool detections_modified = false;
-
-                        // (A) Dual-Threshold Whisper/Cloud Rescue Gate:
-                        // Keep low-confidence YOLO11m-Seg candidates (0.12 <= conf < 0.25) whenever
-                        // a CTD text box overlaps inside them (IoA >= 0.35); prune unconfirmed
-                        // very-low-conf (< 0.22) background candidates to prevent empty FPs.
-                        {
-                            std::vector<vellum::detector::BubbleDetection> gated;
-                            gated.reserve(v2_res.detections.size());
-                            for (auto& d : v2_res.detections) {
-                                if (vellum::detector::is_dialogue_class(d.class_id) && d.confidence < 0.25f) {
-                                    bool ctd_confirmed = false;
-                                    for (const auto& cb : ctd_boxes) {
-                                        if (boxIoA(cb.bbox, d.bbox) >= 0.35f || boxIoA(d.bbox, cb.bbox) >= 0.35f) {
-                                            ctd_confirmed = true;
-                                            break;
-                                        }
-                                    }
-                                    if (ctd_confirmed) {
-                                        d.confidence = std::max(d.confidence, 0.26f);
-                                        gated.push_back(std::move(d));
-                                    } else if (d.confidence >= 0.22f) {
-                                        gated.push_back(std::move(d));
-                                    } else {
-                                        detections_modified = true;
-                                    }
-                                } else {
-                                    gated.push_back(std::move(d));
-                                }
-                            }
-                            v2_res.detections = std::move(gated);
-                        }
-
-                        // (B) Multi-Cluster Waist-Cutting (CTD-Guided):
-                        // If a single merged YOLO11m-Seg mask encloses >= 2 distinct non-overlapping
-                        // CTD text clusters (IoA >= 0.40), split into separate lobe detections.
-                        {
-                            std::vector<vellum::detector::BubbleDetection> split_out;
-                            split_out.reserve(v2_res.detections.size() + 4);
-                            for (auto& d : v2_res.detections) {
-                                if (!vellum::detector::is_dialogue_class(d.class_id) ||
-                                    !v2_cfg.enable_waist_cut ||
-                                    d.mask.empty() ||
-                                    (d.bbox.width() < 60.0f && d.bbox.height() < 60.0f)) {
-                                    split_out.push_back(std::move(d));
-                                    continue;
-                                }
-
-                                std::vector<const CtdBoxInfo*> enclosed;
-                                for (const auto& cb : ctd_boxes) {
-                                    if (boxIoA(cb.bbox, d.bbox) >= 0.35f) {
-                                        bool overlaps_existing_cluster = false;
-                                        for (const auto* prev : enclosed) {
-                                            if (boxIoU(cb.bbox, prev->bbox) >= 0.55f) {
-                                                overlaps_existing_cluster = true;
-                                                break;
-                                            }
-                                        }
-                                        if (!overlaps_existing_cluster) {
-                                            enclosed.push_back(&cb);
-                                        }
-                                    }
-                                }
-
-                                // Require distinct spatial separation between cluster centroids
-                                bool has_separated_clusters = false;
-                                if (enclosed.size() >= 2) {
-                                    for (size_t a = 0; a < enclosed.size() && !has_separated_clusters; ++a) {
-                                        for (size_t b = a + 1; b < enclosed.size(); ++b) {
-                                            const float dx = enclosed[a]->bbox.cx() - enclosed[b]->bbox.cx();
-                                            const float dy = enclosed[a]->bbox.cy() - enclosed[b]->bbox.cy();
-                                            const float dist = std::sqrt(dx * dx + dy * dy);
-                                            const float min_sep = 0.22f * std::min(d.bbox.width(), d.bbox.height());
-                                            if (dist >= std::max(18.0f, min_sep)) {
-                                                has_separated_clusters = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if (enclosed.size() < 2 || !has_separated_clusters) {
-                                    split_out.push_back(std::move(d));
-                                    continue;
-                                }
-
-                                // Partition d.mask pixels across enclosed CTD clusters (Voronoi waist cut)
-                                const size_t kClusters = enclosed.size();
-                                const int mw = d.mask.width;
-                                const int mh = d.mask.height;
-                                std::vector<int> c_min_x(kClusters, mw), c_min_y(kClusters, mh);
-                                std::vector<int> c_max_x(kClusters, -1), c_max_y(kClusters, -1);
-                                std::vector<int> pixel_owner(static_cast<size_t>(mw) * static_cast<size_t>(mh), -1);
-
-                                for (int y = 0; y < mh; ++y) {
-                                    const int gy = d.mask.offset_y + y;
-                                    const size_t row = static_cast<size_t>(y) * static_cast<size_t>(mw);
-                                    for (int x = 0; x < mw; ++x) {
-                                        if (d.mask.data[row + static_cast<size_t>(x)] == 0) continue;
-                                        const int gx = d.mask.offset_x + x;
-                                        int best_k = 0;
-                                        float best_d2 = 1e30f;
-                                        for (size_t k = 0; k < kClusters; ++k) {
-                                            const auto& cb = enclosed[k]->bbox;
-                                            const float px = std::clamp(static_cast<float>(gx), cb.x1, cb.x2);
-                                            const float py = std::clamp(static_cast<float>(gy), cb.y1, cb.y2);
-                                            const float dx = static_cast<float>(gx) - px;
-                                            const float dy = static_cast<float>(gy) - py;
-                                            const float d2 = dx * dx + dy * dy;
-                                            if (d2 < best_d2) {
-                                                best_d2 = d2;
-                                                best_k = static_cast<int>(k);
-                                            }
-                                        }
-                                        pixel_owner[row + static_cast<size_t>(x)] = best_k;
-                                        c_min_x[static_cast<size_t>(best_k)] = std::min(c_min_x[static_cast<size_t>(best_k)], x);
-                                        c_max_x[static_cast<size_t>(best_k)] = std::max(c_max_x[static_cast<size_t>(best_k)], x);
-                                        c_min_y[static_cast<size_t>(best_k)] = std::min(c_min_y[static_cast<size_t>(best_k)], y);
-                                        c_max_y[static_cast<size_t>(best_k)] = std::max(c_max_y[static_cast<size_t>(best_k)], y);
-                                    }
-                                }
-
-                                int valid_children = 0;
-                                std::vector<vellum::detector::BubbleDetection> children;
-                                children.reserve(kClusters);
-                                for (size_t k = 0; k < kClusters; ++k) {
-                                    if (c_max_x[k] <= c_min_x[k] + 8 || c_max_y[k] <= c_min_y[k] + 8) continue;
-                                    vellum::detector::BubbleDetection child = d;
-                                    const int cw = c_max_x[k] - c_min_x[k] + 1;
-                                    const int ch = c_max_y[k] - c_min_y[k] + 1;
-                                    child.mask.offset_x = d.mask.offset_x + c_min_x[k];
-                                    child.mask.offset_y = d.mask.offset_y + c_min_y[k];
-                                    child.mask.width = cw;
-                                    child.mask.height = ch;
-                                    child.mask.data.assign(static_cast<size_t>(cw) * static_cast<size_t>(ch), 0);
-                                    double area_px = 0.0;
-                                    for (int cy = 0; cy < ch; ++cy) {
-                                        const size_t srow = static_cast<size_t>(c_min_y[k] + cy) * static_cast<size_t>(mw);
-                                        const size_t drow = static_cast<size_t>(cy) * static_cast<size_t>(cw);
-                                        for (int cx = 0; cx < cw; ++cx) {
-                                            if (pixel_owner[srow + static_cast<size_t>(c_min_x[k] + cx)] == static_cast<int>(k)) {
-                                                child.mask.data[drow + static_cast<size_t>(cx)] = 255;
-                                                area_px += 1.0;
-                                            }
-                                        }
-                                    }
-                                    child.mask.area_px = area_px;
-                                    child.mask.polygon.clear();
-                                    child.room_polygon.clear();
-                                    child.bbox = vellum::detector::BBox{
-                                        static_cast<float>(child.mask.offset_x),
-                                        static_cast<float>(child.mask.offset_y),
-                                        static_cast<float>(child.mask.offset_x + cw),
-                                        static_cast<float>(child.mask.offset_y + ch)
-                                    };
-                                    child.bbox_norm = vellum::detector::BBox{
-                                        child.bbox.x1 / static_cast<float>(img_w),
-                                        child.bbox.y1 / static_cast<float>(img_h),
-                                        child.bbox.x2 / static_cast<float>(img_w),
-                                        child.bbox.y2 / static_cast<float>(img_h)
-                                    };
-                                    const vellum::detector::BBox mask_safe =
-                                        vellum::detector::computeSafeBBox(child.bbox, child.mask);
-                                    const vellum::detector::BBox& ctd_safe = enclosed[k]->safe_bbox;
-                                    child.safe_bbox = vellum::detector::BBox{
-                                        std::clamp(std::min(mask_safe.x1, ctd_safe.x1), child.bbox.x1, child.bbox.x2),
-                                        std::clamp(std::min(mask_safe.y1, ctd_safe.y1), child.bbox.y1, child.bbox.y2),
-                                        std::clamp(std::max(mask_safe.x2, ctd_safe.x2), child.bbox.x1, child.bbox.x2),
-                                        std::clamp(std::max(mask_safe.y2, ctd_safe.y2), child.bbox.y1, child.bbox.y2)
-                                    };
-                                    children.push_back(std::move(child));
-                                    ++valid_children;
-                                }
-
-                                if (valid_children >= 2) {
-                                    // Run cv_geometry multi-cluster waist-cutting / watershed room polygons
-                                    // immediately on the split lobes so each lobe gets its own distinct room_polygon.
-                                    std::vector<vellum::detector::RoomSeedBlock> split_seeds;
-                                    std::vector<vellum::detector::RectI> split_rects;
-                                    split_seeds.reserve(children.size());
-                                    split_rects.reserve(children.size());
-                                    for (size_t ci = 0; ci < children.size(); ++ci) {
-                                        vellum::detector::RoomSeedBlock seed;
-                                        seed.block_index = static_cast<int>(ci);
-                                        seed.bbox = vellum::detector::RectI{
-                                            static_cast<int>(std::floor(children[ci].safe_bbox.x1)),
-                                            static_cast<int>(std::floor(children[ci].safe_bbox.y1)),
-                                            static_cast<int>(std::ceil(children[ci].safe_bbox.x2)),
-                                            static_cast<int>(std::ceil(children[ci].safe_bbox.y2))
-                                        }.clamped(img_w, img_h);
-                                        split_seeds.push_back(seed);
-                                        split_rects.push_back(vellum::detector::RectI{
-                                            static_cast<int>(std::floor(children[ci].bbox.x1)),
-                                            static_cast<int>(std::floor(children[ci].bbox.y1)),
-                                            static_cast<int>(std::ceil(children[ci].bbox.x2)),
-                                            static_cast<int>(std::ceil(children[ci].bbox.y2))
-                                        }.clamped(img_w, img_h));
-                                    }
-                                    const auto lobe_polys = vellum::detector::computePageRoomPolygons(
-                                        rgb_ptr, img_w, img_h, split_seeds, split_rects, nullptr, true);
-                                    for (size_t ci = 0; ci < children.size() && ci < lobe_polys.size(); ++ci) {
-                                        if (lobe_polys[ci].size() >= 4) {
-                                            children[ci].room_polygon = lobe_polys[ci];
-                                        }
-                                    }
-                                    for (auto& ch : children) {
-                                        split_out.push_back(std::move(ch));
-                                    }
-                                    detections_modified = true;
-                                } else {
-                                    split_out.push_back(std::move(d));
-                                }
-                            }
-                            v2_res.detections = std::move(split_out);
-                        }
-
-                        // (C) Unmatched Extreme-Balloon Rescue:
-                        // Rescue any CTD text box NOT covered by a YOLO11m-Seg bubble (IoU < 0.22 and IoA < 0.35),
-                        // classifying into NarrationBox / SpeechBubble / BorderlessDialogue while suppressing
-                        // artistic SFX (SfxIgnore overlap >= 0.45 or extreme multi-angle stroke scatter).
-                        auto classifyAndFilterCtdBox = [&](const vellum::detector::BBox& b,
-                                                           vellum::detector::ClassId& out_cls) -> bool {
-                            // 1. Suppress if overlapping YOLO SfxIgnore >= 0.45
-                            for (const auto& existing : v2_res.detections) {
-                                if (existing.class_id != vellum::detector::ClassId::SfxIgnore) continue;
-                                if (boxIoA(b, existing.bbox) >= 0.45f || boxIoU(b, existing.bbox) >= 0.45f) {
-                                    return false;
-                                }
-                            }
-
-                            const int x1 = std::clamp(static_cast<int>(std::floor(b.x1)), 0, img_w - 1);
-                            const int y1 = std::clamp(static_cast<int>(std::floor(b.y1)), 0, img_h - 1);
-                            const int x2 = std::clamp(static_cast<int>(std::ceil(b.x2)), x1 + 1, img_w);
-                            const int y2 = std::clamp(static_cast<int>(std::ceil(b.y2)), y1 + 1, img_h);
-                            const int bw = x2 - x1;
-                            const int bh = y2 - y1;
-
-                            // Compute interior local background median
-                            std::array<int, 256> hist{};
-                            int samp_cnt = 0;
-                            const int step = std::max(1, std::max(bw, bh) / 48);
-                            for (int y = y1; y < y2; y += step) {
-                                for (int x = x1; x < x2; x += step) {
-                                    ++hist[static_cast<size_t>(lumaAt(x, y))];
-                                    ++samp_cnt;
-                                }
-                            }
-                            int bg_med = 220;
-                            if (samp_cnt > 0) {
-                                int acc = 0;
-                                const int half = samp_cnt / 2;
-                                for (int v = 0; v < 256; ++v) {
-                                    acc += hist[static_cast<size_t>(v)];
-                                    if (acc >= half) { bg_med = v; break; }
-                                }
-                            }
-
-                            // Check for straight horizontal & vertical box border lines in expanded margin (NarrationBox)
-                            const int pad = std::clamp(std::min(bw, bh) / 4, 4, 18);
-                            const int ex1 = std::max(0, x1 - pad);
-                            const int ey1 = std::max(0, y1 - pad);
-                            const int ex2 = std::min(img_w - 1, x2 + pad);
-                            const int ey2 = std::min(img_h - 1, y2 + pad);
-
-                            auto hasDarkHorizLine = [&](int ys, int ye) -> bool {
-                                const int span = std::max(1, x2 - x1);
-                                for (int y = ys; y <= ye; ++y) {
-                                    int dark = 0;
-                                    for (int x = x1; x < x2; ++x) {
-                                        if (lumaAt(x, y) < 85) ++dark;
-                                    }
-                                    if (static_cast<float>(dark) / static_cast<float>(span) >= 0.72f) return true;
-                                }
-                                return false;
-                            };
-                            auto hasDarkVertLine = [&](int xs, int xe) -> bool {
-                                const int span = std::max(1, y2 - y1);
-                                for (int x = xs; x <= xe; ++x) {
-                                    int dark = 0;
-                                    for (int y = y1; y < y2; ++y) {
-                                        if (lumaAt(x, y) < 85) ++dark;
-                                    }
-                                    if (static_cast<float>(dark) / static_cast<float>(span) >= 0.72f) return true;
-                                }
-                                return false;
-                            };
-
-                            const bool top_line = hasDarkHorizLine(ey1, std::min(img_h - 1, y1 + 4));
-                            const bool bot_line = hasDarkHorizLine(std::max(0, y2 - 4), ey2);
-                            const bool left_line = hasDarkVertLine(ex1, std::min(img_w - 1, x1 + 4));
-                            const bool right_line = hasDarkVertLine(std::max(0, x2 - 4), ex2);
-                            const int box_sides = (top_line ? 1 : 0) + (bot_line ? 1 : 0) +
-                                                  (left_line ? 1 : 0) + (right_line ? 1 : 0);
-
-                            if (box_sides >= 3) {
-                                out_cls = vellum::detector::ClassId::NarrationBox;
-                                return true;
-                            }
-
-                            // Check if surrounded by a closed/radial white or solid black core (SpeechBubble)
-                            const bool is_white_core = (bg_med >= 215);
-                            const bool is_black_core = (bg_med <= 75);
-                            if (is_white_core || is_black_core) {
-                                // Check if outer ring contrasts with core (bubble over gray/art)
-                                int ring_contrast = 0, ring_tot = 0;
-                                const int rpad = std::clamp(std::min(bw, bh) / 3, 8, 28);
-                                const int rx1 = std::max(0, x1 - rpad);
-                                const int ry1 = std::max(0, y1 - rpad);
-                                const int rx2 = std::min(img_w - 1, x2 + rpad);
-                                const int ry2 = std::min(img_h - 1, y2 + rpad);
-                                for (int x = rx1; x <= rx2; x += std::max(1, (rx2 - rx1) / 16)) {
-                                    if (std::abs(lumaAt(x, ry1) - bg_med) >= 35) ++ring_contrast;
-                                    if (std::abs(lumaAt(x, ry2) - bg_med) >= 35) ++ring_contrast;
-                                    ring_tot += 2;
-                                }
-                                for (int y = ry1; y <= ry2; y += std::max(1, (ry2 - ry1) / 16)) {
-                                    if (std::abs(lumaAt(rx1, y) - bg_med) >= 35) ++ring_contrast;
-                                    if (std::abs(lumaAt(rx2, y) - bg_med) >= 35) ++ring_contrast;
-                                    ring_tot += 2;
-                                }
-                                if (ring_tot > 0 && static_cast<float>(ring_contrast) / static_cast<float>(ring_tot) >= 0.30f) {
-                                    out_cls = vellum::detector::ClassId::SpeechBubble;
-                                    return true;
-                                }
-                            }
-
-                            // Unenclosed region over background: suppress artistic SFX with extreme
-                            // multi-angle stroke scatter (diagonal gradient dominance + thick/irregular strokes).
-                            int axial_edges = 0;
-                            int diag_edges = 0;
-                            int ink_px = 0;
-                            int tot_px = 0;
-                            const int gstep = std::max(1, std::max(bw, bh) / 64);
-                            for (int y = y1 + gstep; y < y2 - gstep; y += gstep) {
-                                for (int x = x1 + gstep; x < x2 - gstep; x += gstep) {
-                                    const int c = lumaAt(x, y);
-                                    ++tot_px;
-                                    if (std::abs(c - bg_med) >= 45) ++ink_px;
-                                    const int gx = lumaAt(x + gstep, y) - lumaAt(x - gstep, y);
-                                    const int gy = lumaAt(x, y + gstep) - lumaAt(x, y - gstep);
-                                    const int agx = std::abs(gx);
-                                    const int agy = std::abs(gy);
-                                    const int mag = agx + agy;
-                                    if (mag < 60) continue;
-                                    // Diagonal edge when both |gx| and |gy| are comparable (ratio >= 0.45)
-                                    const int mn = std::min(agx, agy);
-                                    const int mx = std::max(agx, agy);
-                                    if (mx > 0 && static_cast<float>(mn) / static_cast<float>(mx) >= 0.48f) {
-                                        ++diag_edges;
-                                    } else {
-                                        ++axial_edges;
-                                    }
-                                }
-                            }
-                            const int total_edges = axial_edges + diag_edges;
-                            const float diag_ratio = (total_edges > 0)
-                                ? (static_cast<float>(diag_edges) / static_cast<float>(total_edges))
-                                : 0.0f;
-                            const float ink_frac = (tot_px > 0)
-                                ? (static_cast<float>(ink_px) / static_cast<float>(tot_px))
-                                : 0.0f;
-                            // Artistic SFX over gray/screentone has strongly diagonal/jagged strokes
-                            // (diag_ratio >= 0.56) or massive solid-fill ink (>= 0.48) without a bubble border.
-                            if (total_edges >= 20 && (diag_ratio >= 0.56f || (diag_ratio >= 0.46f && ink_frac >= 0.28f))) {
-                                return false;
-                            }
-
-                            // Suppress large mostly-empty background blobs (interior_ink_ratio < 0.008 with < 2
-                            // distinct character columns) and oversized decorative title calligraphy
-                            // (estimated_font_size > 0.048 * image_width) from triggering OCR hallucinations.
-                            if (ink_frac < 0.008f) {
-                                const int col_bins = std::clamp(bw / std::max(1, gstep), 1, 64);
-                                std::vector<int> col_ink(static_cast<size_t>(col_bins), 0);
-                                for (int y = y1 + gstep; y < y2 - gstep; y += gstep) {
-                                    for (int x = x1 + gstep; x < x2 - gstep; x += gstep) {
-                                        if (std::abs(lumaAt(x, y) - bg_med) >= 45) {
-                                            const int bi = std::clamp(((x - x1) * col_bins) / std::max(1, bw), 0, col_bins - 1);
-                                            ++col_ink[static_cast<size_t>(bi)];
-                                        }
-                                    }
-                                }
-                                int distinct_cols = 0;
-                                bool in_col = false;
-                                for (int bi = 0; bi < col_bins; ++bi) {
-                                    if (col_ink[static_cast<size_t>(bi)] > 0) {
-                                        if (!in_col) { ++distinct_cols; in_col = true; }
-                                    } else {
-                                        in_col = false;
-                                    }
-                                }
-                                if (distinct_cols < 2) {
-                                    return false;
-                                }
-                            }
-                            if (static_cast<float>(std::min(bw, bh)) > 0.048f * static_cast<float>(img_w)) {
-                                const vellum::detector::RectI title_rect{x1, y1, x2, y2};
-                                const bool is_vert_box = (bh > static_cast<int>(bw * 1.15));
-                                const auto typo = vellum::detector::analyzeBlockTypographyFromBox(
-                                    rgb_ptr, img_w, img_h, title_rect, is_vert_box, false, nullptr, nullptr);
-                                if (typo.valid && typo.estimated_font_size > 0.048f * static_cast<float>(img_w)) {
-                                    return false;
-                                }
-                            }
-
-                            // For BorderlessDialogue (no enclosing bubble wall):
-                            // Require >= 2 distinct connected ink components (rejecting isolated 1-character
-                            // hand-drawn SFX like `あ`/`っ`) AND interior 3D RGB stddev >= 14 with stroke
-                            // pixel ratio >= 1.5% (rejecting blank clothing-fold shading patches).
-                            {
-                                const int gw = std::clamp(bw / std::max(1, gstep), 4, 64);
-                                const int gh = std::clamp(bh / std::max(1, gstep), 4, 64);
-                                const size_t gtot = static_cast<size_t>(gw) * static_cast<size_t>(gh);
-                                std::vector<uint8_t> g_ink(gtot, 0);
-                                double sum_r = 0.0, sum_g = 0.0, sum_b = 0.0;
-                                double sq_r = 0.0, sq_g = 0.0, sq_b = 0.0;
-                                std::array<int, 256> rh{}, gh_arr{}, bh_arr{};
-                                for (int gy = 0; gy < gh; ++gy) {
-                                    const int sy = std::min(y2 - 1, y1 + (gy * bh) / gh);
-                                    const size_t srow = static_cast<size_t>(sy) * static_cast<size_t>(img_w) * 3ULL;
-                                    for (int gx = 0; gx < gw; ++gx) {
-                                        const int sx = std::min(x2 - 1, x1 + (gx * bw) / gw);
-                                        const size_t off = srow + static_cast<size_t>(sx) * 3ULL;
-                                        const int r = rgb_ptr[off + 0];
-                                        const int g = rgb_ptr[off + 1];
-                                        const int bl = rgb_ptr[off + 2];
-                                        ++rh[static_cast<size_t>(r)];
-                                        ++gh_arr[static_cast<size_t>(g)];
-                                        ++bh_arr[static_cast<size_t>(bl)];
-                                        sum_r += r; sum_g += g; sum_b += bl;
-                                        sq_r += static_cast<double>(r) * r;
-                                        sq_g += static_cast<double>(g) * g;
-                                        sq_b += static_cast<double>(bl) * bl;
-                                    }
-                                }
-                                const double inv_n = 1.0 / static_cast<double>(gtot);
-                                const double var_r = std::max(0.0, sq_r * inv_n - (sum_r * inv_n) * (sum_r * inv_n));
-                                const double var_g = std::max(0.0, sq_g * inv_n - (sum_g * inv_n) * (sum_g * inv_n));
-                                const double var_b = std::max(0.0, sq_b * inv_n - (sum_b * inv_n) * (sum_b * inv_n));
-                                const double rgb_stddev = std::sqrt(var_r + var_g + var_b);
-                                if (rgb_stddev < 14.0) {
-                                    return false;
-                                }
-                                auto medOf = [gtot](const std::array<int, 256>& h) -> int {
-                                    size_t acc = 0;
-                                    const size_t half = gtot / 2;
-                                    for (int v = 0; v < 256; ++v) {
-                                        acc += static_cast<size_t>(h[static_cast<size_t>(v)]);
-                                        if (acc >= half) return v;
-                                    }
-                                    return 255;
-                                };
-                                const int mr = medOf(rh), mg = medOf(gh_arr), mb = medOf(bh_arr);
-                                int stroke_cnt = 0;
-                                for (int gy = 0; gy < gh; ++gy) {
-                                    const int sy = std::min(y2 - 1, y1 + (gy * bh) / gh);
-                                    const size_t srow = static_cast<size_t>(sy) * static_cast<size_t>(img_w) * 3ULL;
-                                    for (int gx = 0; gx < gw; ++gx) {
-                                        const int sx = std::min(x2 - 1, x1 + (gx * bw) / gw);
-                                        const size_t off = srow + static_cast<size_t>(sx) * 3ULL;
-                                        const int dr = static_cast<int>(rgb_ptr[off + 0]) - mr;
-                                        const int dg = static_cast<int>(rgb_ptr[off + 1]) - mg;
-                                        const int db = static_cast<int>(rgb_ptr[off + 2]) - mb;
-                                        if (dr * dr + dg * dg + db * db > 38 * 38) {
-                                            g_ink[static_cast<size_t>(gy) * static_cast<size_t>(gw) + static_cast<size_t>(gx)] = 1;
-                                            ++stroke_cnt;
-                                        }
-                                    }
-                                }
-                                const float stroke_ratio = static_cast<float>(stroke_cnt) / static_cast<float>(gtot);
-                                if (stroke_ratio < 0.015f) {
-                                    return false;
-                                }
-                                std::vector<uint8_t> vis(gtot, 0);
-                                std::vector<int> q;
-                                q.reserve(128);
-                                int distinct_comps = 0;
-                                static constexpr int kDx8[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
-                                static constexpr int kDy8[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
-                                for (int gy = 0; gy < gh; ++gy) {
-                                    for (int gx = 0; gx < gw; ++gx) {
-                                        const int sidx = gy * gw + gx;
-                                        if (!g_ink[static_cast<size_t>(sidx)] || vis[static_cast<size_t>(sidx)]) continue;
-                                        vis[static_cast<size_t>(sidx)] = 1;
-                                        q.clear();
-                                        q.push_back(sidx);
-                                        size_t qh = 0;
-                                        while (qh < q.size()) {
-                                            const int cur = q[qh++];
-                                            const int cx = cur % gw;
-                                            const int cy = cur / gw;
-                                            for (int k = 0; k < 8; ++k) {
-                                                const int nx = cx + kDx8[k];
-                                                const int ny = cy + kDy8[k];
-                                                if (nx < 0 || nx >= gw || ny < 0 || ny >= gh) continue;
-                                                const int nidx = ny * gw + nx;
-                                                if (g_ink[static_cast<size_t>(nidx)] && !vis[static_cast<size_t>(nidx)]) {
-                                                    vis[static_cast<size_t>(nidx)] = 1;
-                                                    q.push_back(nidx);
-                                                }
-                                            }
-                                        }
-                                        if (q.size() >= 2) {
-                                            ++distinct_comps;
-                                        }
-                                    }
-                                }
-                                if (distinct_comps < 2) {
-                                    return false;
-                                }
-                            }
-
-                            out_cls = vellum::detector::ClassId::BorderlessDialogue;
-                            return true;
-                        };
-
-                        int next_id = static_cast<int>(v2_res.detections.size());
-                        for (const auto& cb : ctd_boxes) {
-                            bool covered = false;
-                            for (const auto& existing : v2_res.detections) {
-                                if (existing.class_id == vellum::detector::ClassId::SfxIgnore) continue;
-                                const float iou = boxIoU(cb.bbox, existing.bbox);
-                                const float ioa = std::max(boxIoA(cb.bbox, existing.bbox), boxIoA(existing.bbox, cb.bbox));
-                                if (iou >= 0.22f || ioa >= 0.35f) {
-                                    covered = true;
-                                    break;
-                                }
-                            }
-                            if (covered) continue;
-
-                            vellum::detector::ClassId rescued_cls = vellum::detector::ClassId::BorderlessDialogue;
-                            if (!classifyAndFilterCtdBox(cb.bbox, rescued_cls)) {
-                                continue;
-                            }
-
-                            vellum::detector::BubbleDetection rescued;
-                            rescued.id = next_id++;
-                            rescued.reading_order = next_id;
-                            rescued.class_id = rescued_cls;
-                            rescued.class_name = vellum::detector::class_id_to_string(rescued_cls);
-                            rescued.confidence = std::max(cb.confidence, 0.35f);
-                            rescued.bbox = cb.bbox;
-                            rescued.bbox_norm = vellum::detector::BBox{
-                                cb.bbox.x1 / static_cast<float>(img_w),
-                                cb.bbox.y1 / static_cast<float>(img_h),
-                                cb.bbox.x2 / static_cast<float>(img_w),
-                                cb.bbox.y2 / static_cast<float>(img_h)
-                            };
-                            rescued.safe_bbox = cb.safe_bbox;
-                            v2_res.detections.push_back(std::move(rescued));
-                            detections_modified = true;
-                        }
-
-                        if (detections_modified) {
-                            for (size_t i = 0; i < v2_res.detections.size(); ++i) {
-                                v2_res.detections[i].id = static_cast<int>(i);
-                            }
-                            vellum::detector::runGeometryPostproc(v2_res, v2_cfg, rgb_ptr);
-                        }
-                    } catch (...) {
-                        // Best-effort active hybrid fusion; never fail primary YOLO detection
-                    }
-                }
+                // Opt-In Lazy-Loaded Neural Borderless Rescue (Default OFF = 0 VRAM / 0 overhead).
+                run_lazy_ctd_neural_rescue(
+                    ctx,
+                    v2_res,
+                    rgb_ptr,
+                    img_w,
+                    img_h,
+                    v2_cfg,
+                    opts,
+                    keep_hint.keep_alive.value_or(false),
+                    neural_rescue_status,
+                    neural_rescue_added);
             }
             // Cooperative 8ms yield for clean 60 Hz Windows DWM frames after heavy GPU detect
             std::this_thread::sleep_for(std::chrono::milliseconds(8));
@@ -1225,6 +696,7 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                     {"panel_id", d.panel_id},
                     {"speaker_id", d.speaker_cluster_id},
                     {"is_cross_panel", d.is_cross_panel},
+                    {"is_neural_rescue", d.is_neural_rescue},
                 };
                 if (!d.room_polygon.empty()) {
                     json rpoly = json::array();
@@ -1311,6 +783,9 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                 {"execution_provider", v2_res.runtime_meta.execution_provider},
                 {"detector_backend", v2_schema["runtime_meta"]["backend"]},
                 {"detector_model", v2_res.runtime_meta.model_name},
+                {"neural_borderless_rescue", v2_cfg.neural_borderless_rescue},
+                {"neural_rescue_status", neural_rescue_status},
+                {"neural_rescue_added", neural_rescue_added},
                 {"model_path", resolved_model_path},
                 {"runtime_meta", v2_schema["runtime_meta"]},
                 {"mask_id", mask_id},
@@ -1515,10 +990,25 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                 }
             }
 
+            const auto neural_rescue_ids = parse_neural_rescue_ids(raw_boxes_json);
             json blocks_json = json::array();
             json texts_json = json::array();
+            json dropped_rescue_ids = json::array();
             for (const auto& blk : ocr_res.blocks) {
-                blocks_json.push_back(blk.to_json());
+                json bobj = blk.to_json();
+                if (neural_rescue_ids.count(blk.id) > 0) {
+                    const auto gate = vellum::detector::evaluateNeuralRescueOcrGate(
+                        blk.source_text, blk.ocr_entropy, blk.low_ocr_confidence, opts.source_lang);
+                    bobj["is_neural_rescue"] = true;
+                    bobj["ocr_gate_passed"] = gate.keep;
+                    bobj["ocr_gate_reason"] = gate.reason;
+                    if (!gate.keep) {
+                        dropped_rescue_ids.push_back(blk.id);
+                        std::fprintf(stderr, "[NEURAL-RESCUE] OCR gate dropped id=%s reason=%s text='%s' entropy=%.2f\n",
+                                     blk.id.c_str(), gate.reason.c_str(), blk.source_text.c_str(), blk.ocr_entropy);
+                    }
+                }
+                blocks_json.push_back(std::move(bobj));
                 texts_json.push_back(blk.source_text);
             }
 
@@ -1531,6 +1021,8 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                 {"execution_provider", ocr_res.execution_provider},
                 {"neighbor_blanked_blocks", ocr_res.neighbor_blanked_blocks},
                 {"low_confidence_ocr_ids", ocr_res.low_confidence_ocr_ids},
+                {"dropped_neural_rescue_ids", dropped_rescue_ids},
+                {"neural_rescue_dropped", dropped_rescue_ids.size()},
                 {"count", ocr_res.blocks.size()},
                 {"texts", std::move(texts_json)},
                 {"blocks", blocks_json},
@@ -1635,9 +1127,33 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
 
             json results_json = json::array();
             for (size_t i = 0; i < batch_out.size(); ++i) {
+                std::unordered_set<std::string> page_rescue_ids;
+                if (i < pages_arr.size() && pages_arr[i].is_object()) {
+                    const auto& p = pages_arr[i];
+                    if (p.contains("blocks") && p["blocks"].is_array()) {
+                        for (const auto& entry : p["blocks"]) {
+                            if (entry.is_object() && entry.value("is_neural_rescue", false)) {
+                                const std::string bid = entry.value("id", std::string(""));
+                                if (!bid.empty()) page_rescue_ids.insert(bid);
+                            }
+                        }
+                    }
+                }
                 json blocks_json = json::array();
+                json dropped_ids = json::array();
                 for (const auto& blk : batch_out[i].blocks) {
-                    blocks_json.push_back(blk.to_json());
+                    json bobj = blk.to_json();
+                    if (page_rescue_ids.count(blk.id) > 0) {
+                        const auto gate = vellum::detector::evaluateNeuralRescueOcrGate(
+                            blk.source_text, blk.ocr_entropy, blk.low_ocr_confidence, opts.source_lang);
+                        bobj["is_neural_rescue"] = true;
+                        bobj["ocr_gate_passed"] = gate.keep;
+                        bobj["ocr_gate_reason"] = gate.reason;
+                        if (!gate.keep) {
+                            dropped_ids.push_back(blk.id);
+                        }
+                    }
+                    blocks_json.push_back(std::move(bobj));
                 }
                 results_json.push_back({
                     {"page_index", static_cast<int>(i)},
@@ -1646,6 +1162,7 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                     {"ocr_model", batch_out[i].ocr_model},
                     {"execution_provider", batch_out[i].execution_provider},
                     {"low_confidence_ocr_ids", batch_out[i].low_confidence_ocr_ids},
+                    {"dropped_neural_rescue_ids", std::move(dropped_ids)},
                     {"blocks", std::move(blocks_json)},
                 });
             }
@@ -1820,9 +1337,13 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             return;
         }
 
-        // Parse optional rich `blocks` metadata (preserving safe_bbox, room_polygon, class_name)
-        // so /api/stage/inpaint never depends on InstanceMask buffers surviving JSON round-trips.
+        // Parse optional rich `blocks` metadata (preserving safe_bbox, room_polygon, class_name,
+        // and Anti-Damage OCR-Before-Inpaint Gate status for neural-rescued BorderlessDialogue blocks).
         std::vector<vellum::detector::BubbleDetection> rich_blocks;
+        bool filtered_by_ocr_gate = false;
+        const std::string inpaint_src_lang = req.form.has_field("source_lang")
+            ? pipeline::TextDetector::normalize_source_language(req.form.get_field("source_lang"))
+            : current_settings.value("source_lang", std::string("ja"));
         if (req.form.has_field("blocks")) {
             const json parsed_blocks = json::parse(req.form.get_field("blocks"), nullptr, false);
             if (parsed_blocks.is_array()) {
@@ -1831,9 +1352,33 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                     if (!entry.is_object() || !entry.contains("bbox") || !entry["bbox"].is_array() || entry["bbox"].size() < 4) {
                         continue;
                     }
+                    const bool is_rescue = entry.value("is_neural_rescue", false);
+                    if (is_rescue) {
+                        if (entry.contains("ocr_gate_passed") && entry["ocr_gate_passed"].is_boolean() &&
+                            !entry["ocr_gate_passed"].get<bool>()) {
+                            filtered_by_ocr_gate = true;
+                            continue;
+                        }
+                        if (entry.contains("original_text") || entry.contains("source_text")) {
+                            const std::string ocr_txt = entry.value(
+                                "original_text", entry.value("source_text", std::string("")));
+                            const float ent = entry.contains("ocr_entropy") && entry["ocr_entropy"].is_number()
+                                ? entry["ocr_entropy"].get<float>()
+                                : 0.0f;
+                            const bool low_conf = entry.value("low_ocr_confidence", false);
+                            const auto gate = vellum::detector::evaluateNeuralRescueOcrGate(
+                                ocr_txt, ent, low_conf, inpaint_src_lang);
+                            if (!gate.keep) {
+                                filtered_by_ocr_gate = true;
+                                continue;
+                            }
+                        }
+                    }
                     vellum::detector::BubbleDetection d;
                     d.id = det_id++;
-                    const std::string cname = util::to_lower_ascii(entry.value("class_name", std::string("")));
+                    d.is_neural_rescue = is_rescue;
+                    const std::string cname = util::to_lower_ascii(
+                        entry.value("class_name", entry.value("bubble_class", std::string(""))));
                     if (cname.find("borderless") != std::string::npos) {
                         d.class_id = vellum::detector::ClassId::BorderlessDialogue;
                     } else if (cname.find("narration") != std::string::npos) {
@@ -1864,6 +1409,18 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                     rich_blocks.push_back(std::move(d));
                 }
             }
+        }
+        if (filtered_by_ocr_gate) {
+            std::vector<std::array<int, 4>> surviving_boxes;
+            surviving_boxes.reserve(rich_blocks.size());
+            for (const auto& rb : rich_blocks) {
+                surviving_boxes.push_back({
+                    static_cast<int>(std::floor(rb.bbox.x1)),
+                    static_cast<int>(std::floor(rb.bbox.y1)),
+                    static_cast<int>(std::ceil(rb.bbox.x2)),
+                    static_cast<int>(std::ceil(rb.bbox.y2))});
+            }
+            selected_bboxes = std::move(surviving_boxes);
         }
 
         if (!has_explicit_mask) {
@@ -1898,19 +1455,57 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             if (selected_bboxes.has_value()) {
                 pipeline::LamaInpainter::restrict_mask_to_bboxes(working_mask, *selected_bboxes, orig_w, orig_h, 8);
             }
-            // Guarantee non-empty pixel-accurate stroke mask even if cached mask had gaps for any block
+            // Guarantee non-empty pixel-accurate stroke mask even if cached mask had gaps for any block,
+            // while preserving CTD's tight pixel-level segmentation mask for neural-rescued BorderlessDialogue.
             if (!rich_blocks.empty()) {
-                const auto rgb_stroke_mask = vellum::detector::buildTextStrokeInpaintMask(
-                    rgb_image.data(), orig_w, orig_h, rich_blocks);
-                if (rgb_stroke_mask.size() == working_mask.size()) {
-                    for (size_t i = 0; i < working_mask.size(); ++i) {
-                        if (rgb_stroke_mask[i] > 0) working_mask[i] = 255;
+                std::vector<vellum::detector::BubbleDetection> blocks_needing_union;
+                blocks_needing_union.reserve(rich_blocks.size());
+                for (const auto& rb : rich_blocks) {
+                    if (rb.class_id == vellum::detector::ClassId::BorderlessDialogue && rb.is_neural_rescue &&
+                        rb.bbox.is_valid()) {
+                        const int x1 = std::clamp(static_cast<int>(std::floor(rb.bbox.x1)), 0, orig_w);
+                        const int y1 = std::clamp(static_cast<int>(std::floor(rb.bbox.y1)), 0, orig_h);
+                        const int x2 = std::clamp(static_cast<int>(std::ceil(rb.bbox.x2)), x1, orig_w);
+                        const int y2 = std::clamp(static_cast<int>(std::ceil(rb.bbox.y2)), y1, orig_h);
+                        int existing_px = 0;
+                        for (int y = y1; y < y2 && existing_px < 16; ++y) {
+                            const size_t row = static_cast<size_t>(y) * static_cast<size_t>(orig_w);
+                            for (int x = x1; x < x2; ++x) {
+                                if (working_mask[row + static_cast<size_t>(x)] > 0) {
+                                    ++existing_px;
+                                    if (existing_px >= 16) break;
+                                }
+                            }
+                        }
+                        if (existing_px >= 16) {
+                            continue;  // Keep CTD's tight text mask intact without expanding over artwork
+                        }
+                    }
+                    blocks_needing_union.push_back(rb);
+                }
+                if (!blocks_needing_union.empty()) {
+                    const auto rgb_stroke_mask = vellum::detector::buildTextStrokeInpaintMask(
+                        rgb_image.data(), orig_w, orig_h, blocks_needing_union);
+                    if (rgb_stroke_mask.size() == working_mask.size()) {
+                        for (size_t i = 0; i < working_mask.size(); ++i) {
+                            if (rgb_stroke_mask[i] > 0) working_mask[i] = 255;
+                        }
                     }
                 }
             }
         }
 
         opts.bboxes = selected_bboxes;
+        opts.force_tier3_bboxes.clear();
+        for (const auto& rb : rich_blocks) {
+            if (rb.class_id == vellum::detector::ClassId::BorderlessDialogue && rb.bbox.is_valid()) {
+                opts.force_tier3_bboxes.push_back({
+                    static_cast<int>(std::floor(rb.bbox.x1)),
+                    static_cast<int>(std::floor(rb.bbox.y1)),
+                    static_cast<int>(std::ceil(rb.bbox.x2)),
+                    static_cast<int>(std::ceil(rb.bbox.y2))});
+            }
+        }
         bool refine_mask = opts.refine_mask;
         bool include_base64 = false;
         if (req.form.has_field("tile_padding")) {
@@ -2991,6 +2586,18 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
         std::string cleaned_image_id;
         std::string cleaned_image_url;
         std::string cleaned_image_payload;
+        bool neural_borderless_rescue_active = current_settings.value("neural_borderless_rescue", false);
+        if (req.form.has_field("neural_borderless_rescue")) {
+            neural_borderless_rescue_active = parse_bool_param(
+                req.form.get_field("neural_borderless_rescue"), neural_borderless_rescue_active);
+        } else if (req.has_param("neural_borderless_rescue")) {
+            neural_borderless_rescue_active = parse_bool_param(
+                req.get_param_value("neural_borderless_rescue"), neural_borderless_rescue_active);
+        }
+        std::string page_rescue_status = "off";
+        size_t page_rescue_added = 0;
+        size_t page_rescue_kept = 0;
+        size_t page_rescue_dropped = 0;
 
         const BatchKeepAliveHint keep_hint = parse_batch_keep_alive(req);
         const bool want_auto_unload = current_settings.value("auto_unload_vram", true);
@@ -3034,6 +2641,7 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                 v2_cfg.enable_cv_style_detect = current_settings.value("enable_cv_style_detect", true);
                 v2_cfg.enable_waist_cut = current_settings.value("enable_waist_cut", true);
                 v2_cfg.auto_deskew_scans = current_settings.value("auto_deskew_scans", false);
+                v2_cfg.neural_borderless_rescue = neural_borderless_rescue_active;
                 {
                     std::string auto_prec = current_settings.value("detector_precision", std::string("balanced"));
                     if (req.form.has_field("detector_precision")) {
@@ -3088,14 +2696,30 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                 v2_det_result = vellum::detector::AdaptiveTiler::detectPage(
                     *ctx.detector_v2, rgb_image.data(), orig_w, orig_h, upload.filename, v2_cfg);
 
-                // Build tight text-stroke inpainting mask strictly inside each dialogue safe_bbox
-                // (never pass full YOLO/RF-DETR bubble segmentation masks into LaMa inpainting).
-                page_mask = vellum::detector::buildTextStrokeInpaintMask(
-                    rgb_image.data(), orig_w, orig_h, v2_det_result.detections);
+                // Opt-In Lazy-Loaded Neural Borderless Rescue (Default OFF = 0 VRAM / 0 overhead).
+                run_lazy_ctd_neural_rescue(
+                    ctx,
+                    v2_det_result,
+                    rgb_image.data(),
+                    orig_w,
+                    orig_h,
+                    v2_cfg,
+                    det_opts,
+                    !det_opts.auto_unload,
+                    page_rescue_status,
+                    page_rescue_added);
 
-                const auto mask_png = pipeline::TextDetector::encode_mask_png(
-                    page_mask, orig_w, orig_h);
-                std::tie(mask_id, mask_url) = save_mask_png_to_cache(mask_png);
+                // Build preliminary glyph mask ONLY from non-rescued YOLO bubbles for furigana OCR masking
+                // so rescued BorderlessDialogue blocks are validated by OCR BEFORE final inpaint mask creation.
+                std::vector<vellum::detector::BubbleDetection> yolo_only_dets;
+                yolo_only_dets.reserve(v2_det_result.detections.size());
+                for (const auto& d : v2_det_result.detections) {
+                    if (!d.is_neural_rescue) {
+                        yolo_only_dets.push_back(d);
+                    }
+                }
+                const std::vector<uint8_t> ocr_glyph_mask = vellum::detector::buildTextStrokeInpaintMask(
+                    rgb_image.data(), orig_w, orig_h, yolo_only_dets);
 
                 // Stage 2: Multi-Language OCR Router (`manga-ocr` / `rapidocr-ppocrv4` / `paddleocr-vl-gguf`)
                 ctx.set_live_stage("ocr", ocr_opts.ocr_model.empty() ? "manga-ocr" : ocr_opts.ocr_model, 2, 4);
@@ -3144,11 +2768,84 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                     ocr_inputs.push_back(std::move(item));
                 }
 
-                ocr_opts.page_glyph_mask = &page_mask;
+                ocr_opts.page_glyph_mask = &ocr_glyph_mask;
                 ocr_opts.page_glyph_mask_w = orig_w;
                 ocr_opts.page_glyph_mask_h = orig_h;
                 ocr_result = ctx.ocr_engine->recognize_rgb(
                     rgb_image.data(), orig_w, orig_h, ocr_inputs, ocr_opts);
+
+                // Anti-Damage Shield: OCR-Before-Inpaint Gate for neural-rescued BorderlessDialogue blocks.
+                // Discard any rescued block whose OCR output is empty, non-script, 1-char noise, or gibberish
+                // BEFORE building the final inpaint mask so LaMa NEVER patches non-text artwork.
+                if (page_rescue_added > 0) {
+                    std::unordered_set<std::string> dropped_rescue_ids;
+                    decltype(ocr_result.blocks) kept_ocr_blocks;
+                    kept_ocr_blocks.reserve(ocr_result.blocks.size());
+                    for (auto& blk : ocr_result.blocks) {
+                        const auto dit = det_index_by_id.find(blk.id);
+                        const bool is_rescue =
+                            (dit != det_index_by_id.end() &&
+                             dit->second < v2_det_result.detections.size() &&
+                             v2_det_result.detections[dit->second].is_neural_rescue);
+                        if (is_rescue) {
+                            const auto gate = vellum::detector::evaluateNeuralRescueOcrGate(
+                                blk.source_text, blk.ocr_entropy, blk.low_ocr_confidence, src_lang);
+                            if (!gate.keep) {
+                                dropped_rescue_ids.insert(blk.id);
+                                ++page_rescue_dropped;
+                                std::fprintf(stderr, "[NEURAL-RESCUE] OCR gate dropped id=%s reason=%s text='%s' entropy=%.2f\n",
+                                             blk.id.c_str(), gate.reason.c_str(), blk.source_text.c_str(), blk.ocr_entropy);
+                                continue;
+                            }
+                            ++page_rescue_kept;
+                        }
+                        kept_ocr_blocks.push_back(std::move(blk));
+                    }
+                    ocr_result.blocks = std::move(kept_ocr_blocks);
+
+                    if (!dropped_rescue_ids.empty()) {
+                        std::vector<vellum::detector::BubbleDetection> kept_dets;
+                        kept_dets.reserve(v2_det_result.detections.size());
+                        for (auto& d : v2_det_result.detections) {
+                            const std::string bid = "b_" + std::to_string(d.id);
+                            if (dropped_rescue_ids.count(bid) > 0) {
+                                continue;
+                            }
+                            kept_dets.push_back(std::move(d));
+                        }
+                        v2_det_result.detections = std::move(kept_dets);
+
+                        // Rebuild lookup maps & detected_bboxes from surviving detections only
+                        det_index_by_id.clear();
+                        detected_bboxes.clear();
+                        for (size_t di = 0; di < v2_det_result.detections.size(); ++di) {
+                            const auto& d = v2_det_result.detections[di];
+                            if (d.class_id == vellum::detector::ClassId::SfxIgnore) continue;
+                            const std::string bid = "b_" + std::to_string(d.id);
+                            det_index_by_id[bid] = di;
+                            detected_bboxes.push_back({
+                                static_cast<int>(std::lround(d.bbox.x1)),
+                                static_cast<int>(std::lround(d.bbox.y1)),
+                                static_cast<int>(std::lround(d.bbox.x2)),
+                                static_cast<int>(std::lround(d.bbox.y2))});
+                        }
+                        ocr_result.low_confidence_ocr_ids.erase(
+                            std::remove_if(
+                                ocr_result.low_confidence_ocr_ids.begin(),
+                                ocr_result.low_confidence_ocr_ids.end(),
+                                [&](const std::string& id) { return dropped_rescue_ids.count(id) > 0; }),
+                            ocr_result.low_confidence_ocr_ids.end());
+                    }
+                }
+
+                // Now build final tight text-stroke inpainting mask from ONLY surviving detections
+                // (never masking dropped neural-rescue false positives).
+                page_mask = vellum::detector::buildTextStrokeInpaintMask(
+                    rgb_image.data(), orig_w, orig_h, v2_det_result.detections);
+
+                const auto mask_png = pipeline::TextDetector::encode_mask_png(
+                    page_mask, orig_w, orig_h);
+                std::tie(mask_id, mask_url) = save_mask_png_to_cache(mask_png);
 
                 // Launch Stage 4 (LLM Translation) asynchronously in parallel with Stage 3 (LaMa Inpainting)
                 // since translation only depends on OCR text (plus optional compressed vision JPEG).
@@ -3205,6 +2902,16 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                 // Stage 3: Tile-Based LaMa Inpainting + Solid-Bubble Clean Erase
                 // Run synchronously BEFORE Stage 4 LLM so LaMa CUDA tiles never contend with local LM Studio VRAM.
                 inpaint_opts.bboxes = detected_bboxes;
+                inpaint_opts.force_tier3_bboxes.clear();
+                for (const auto& det : v2_det_result.detections) {
+                    if (det.class_id == vellum::detector::ClassId::BorderlessDialogue && det.bbox.is_valid()) {
+                        inpaint_opts.force_tier3_bboxes.push_back({
+                            static_cast<int>(std::floor(det.bbox.x1)),
+                            static_cast<int>(std::floor(det.bbox.y1)),
+                            static_cast<int>(std::ceil(det.bbox.x2)),
+                            static_cast<int>(std::ceil(det.bbox.y2))});
+                    }
+                }
                 inpaint_opts.refine_mask = false;
                 inpaint_result = ctx.inpainter->inpaint_rgb(
                     rgb_image.data(), orig_w, orig_h, page_mask, inpaint_opts);
@@ -3335,6 +3042,9 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
                 dit != det_index_by_id.end() && dit->second < v2_det_result.detections.size()) {
                 const auto& d = v2_det_result.detections[dit->second];
                 block_obj["speaker_id"] = d.speaker_cluster_id;
+                block_obj["class_id"] = static_cast<int>(d.class_id);
+                block_obj["class_name"] = d.class_name;
+                block_obj["is_neural_rescue"] = d.is_neural_rescue;
                 if (!d.room_polygon.empty()) {
                     json rpoly = json::array();
                     for (const auto& pt : d.room_polygon) {
@@ -3430,6 +3140,10 @@ void register_pipeline_routes(httplib::Server& server, AppContext& ctx) {
             {"runtime_meta", std::move(combined_runtime_meta)},
             {"detector_backend", v2_schema["runtime_meta"]["backend"]},
             {"detector_model", v2_det_result.runtime_meta.model_name},
+            {"neural_borderless_rescue", neural_borderless_rescue_active},
+            {"neural_rescue_status", page_rescue_status},
+            {"neural_rescue_kept", page_rescue_kept},
+            {"neural_rescue_dropped", page_rescue_dropped},
             {"tiles_detected", v2_det_result.runtime_meta.tiles_processed},
             {"provider", translation_res.provider},
             {"translation_status", translation_res.status},

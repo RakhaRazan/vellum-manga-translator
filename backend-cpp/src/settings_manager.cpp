@@ -829,6 +829,7 @@ json SettingsManager::build_default_settings() {
         {"enable_adaptive_tiling", true},
         {"sfx_suppress_iou", 0.60},
         {"extreme_balloon_sensitivity", 50},
+        {"neural_borderless_rescue", false},
         {"ocr_model", "auto"},
         {"inpainting_model", "lama-manga"},
         {"inpaint_api_url", "http://127.0.0.1:8188"},
@@ -880,6 +881,7 @@ json SettingsManager::build_default_settings() {
         {"upscale_split_spreads", false},
         {"upscale_join_spreads", false},
         {"upscale_target_volume_mb", 0},
+        {"auto_delete_title_cache_after_export", false},
     };
 }
 
@@ -1253,6 +1255,10 @@ json SettingsManager::sanitize_and_merge(const json& raw, const json& base) cons
         ? coerce_bool(raw["auto_deskew_scans"], current.value("auto_deskew_scans", false))
         : current.value("auto_deskew_scans", false);
 
+    const bool neural_borderless_rescue = (raw.contains("neural_borderless_rescue") && !raw["neural_borderless_rescue"].is_null())
+        ? coerce_bool(raw["neural_borderless_rescue"], current.value("neural_borderless_rescue", false))
+        : current.value("neural_borderless_rescue", false);
+
     const bool auto_mask_furigana_ocr = (raw.contains("auto_mask_furigana_ocr") && !raw["auto_mask_furigana_ocr"].is_null())
         ? coerce_bool(raw["auto_mask_furigana_ocr"], current.value("auto_mask_furigana_ocr", true))
         : current.value("auto_mask_furigana_ocr", true);
@@ -1460,6 +1466,14 @@ json SettingsManager::sanitize_and_merge(const json& raw, const json& base) cons
         ? clamp_int(raw["upscale_target_volume_mb"], 0, 100000, current.value("upscale_target_volume_mb", 0))
         : std::clamp(current.value("upscale_target_volume_mb", 0), 0, 100000);
 
+    const bool auto_delete_title_cache_after_export =
+        (raw.contains("auto_delete_title_cache_after_export") &&
+         !raw["auto_delete_title_cache_after_export"].is_null())
+        ? coerce_bool(
+            raw["auto_delete_title_cache_after_export"],
+            current.value("auto_delete_title_cache_after_export", false))
+        : current.value("auto_delete_title_cache_after_export", false);
+
     return {
         {"active_provider", active_provider},
         {"provider", active_provider},
@@ -1496,6 +1510,7 @@ json SettingsManager::sanitize_and_merge(const json& raw, const json& base) cons
         {"enable_adaptive_tiling", enable_adaptive_tiling},
         {"sfx_suppress_iou", sfx_suppress_iou},
         {"extreme_balloon_sensitivity", extreme_balloon_sensitivity},
+        {"neural_borderless_rescue", neural_borderless_rescue},
         {"ocr_model", ocr_model},
         {"inpainting_model", inpainting_model},
         {"inpaint_api_url", inpaint_api_url},
@@ -1544,6 +1559,7 @@ json SettingsManager::sanitize_and_merge(const json& raw, const json& base) cons
         {"upscale_split_spreads", upscale_split_spreads},
         {"upscale_join_spreads", upscale_join_spreads},
         {"upscale_target_volume_mb", upscale_target_volume_mb},
+        {"auto_delete_title_cache_after_export", auto_delete_title_cache_after_export},
     };
 }
 

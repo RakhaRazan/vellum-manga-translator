@@ -816,7 +816,9 @@ void mergeFragmentedTextRegionsDBSCAN(
     std::vector<size_t> cand_idx;
     cand_idx.reserve(n);
     for (size_t i = 0; i < n; ++i) {
-        if (isMergeCandidate(detections[i].class_id) && detections[i].bbox.is_valid()) {
+        if (!detections[i].is_neural_rescue &&
+            isMergeCandidate(detections[i].class_id) &&
+            detections[i].bbox.is_valid()) {
             cand_idx.push_back(i);
         }
     }

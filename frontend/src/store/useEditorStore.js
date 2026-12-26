@@ -876,6 +876,7 @@ export const DEFAULT_PIPELINE_CONFIG = {
   enableAdaptiveTiling: true,
   sfxSuppressIou: 0.60,
   extremeBalloonSensitivity: 50,
+  neuralBorderlessRescue: false,
   ocrModel: 'auto',
   inpaintingModel: 'lama-manga',
   inpaintApiUrl: 'http://127.0.0.1:8188',
@@ -915,6 +916,7 @@ export const DEFAULT_PIPELINE_CONFIG = {
   upscaleSplitSpreads: false,
   upscaleJoinSpreads: false,
   upscaleTargetVolumeMb: 0,
+  autoDeleteTitleCacheAfterExport: false,
 };
 
 function computeBoxIntersectionArea(a, b) {
@@ -1260,6 +1262,7 @@ export function normalizeBlocks(rawBlocks = [], options = null) {
       ...b,
       id: b.id || `block_${String(index + 1).padStart(3, '0')}`,
       order: b.order ?? index + 1,
+      is_neural_rescue: Boolean(b.is_neural_rescue),
       bbox: [x1, y1, x1 + bboxWidth, y1 + bboxHeight],
       bubble_bbox: rawBubbleBox ? [...rawBubbleBox] : b.bubble_bbox,
       safe_bbox: backendSafeBox ? [...backendSafeBox] : b.safe_bbox,
@@ -3747,6 +3750,10 @@ export const useEditorStore = create((set, get) => ({
           backendSettings.extreme_balloon_sensitivity !== undefined
             ? Math.max(0, Math.min(100, Math.round(Number(backendSettings.extreme_balloon_sensitivity) / 25) * 25))
             : (state.pipelineConfig.extremeBalloonSensitivity ?? 50),
+        neuralBorderlessRescue:
+          backendSettings.neural_borderless_rescue !== undefined
+            ? Boolean(backendSettings.neural_borderless_rescue)
+            : Boolean(state.pipelineConfig.neuralBorderlessRescue ?? false),
         ocrModel:
           backendSettings.ocr_model ?? state.pipelineConfig.ocrModel,
         inpaintingModel:
@@ -3880,6 +3887,10 @@ export const useEditorStore = create((set, get) => ({
           backendSettings.upscale_target_volume_mb !== undefined
             ? Number(backendSettings.upscale_target_volume_mb)
             : state.pipelineConfig.upscaleTargetVolumeMb ?? 0,
+        autoDeleteTitleCacheAfterExport:
+          backendSettings.auto_delete_title_cache_after_export !== undefined
+            ? Boolean(backendSettings.auto_delete_title_cache_after_export)
+            : state.pipelineConfig.autoDeleteTitleCacheAfterExport ?? false,
       };
 
       const nextPresets =
@@ -3959,6 +3970,7 @@ export const useEditorStore = create((set, get) => ({
       enable_adaptive_tiling: Boolean(p.enableAdaptiveTiling ?? true),
       sfx_suppress_iou: Number(p.sfxSuppressIou ?? 0.60),
       extreme_balloon_sensitivity: Math.max(0, Math.min(100, Math.round(Number(p.extremeBalloonSensitivity ?? 50) / 25) * 25)),
+      neural_borderless_rescue: Boolean(p.neuralBorderlessRescue ?? false),
       ocr_model: p.ocrModel || 'auto',
       inpainting_model: p.inpaintingModel || 'lama-manga',
       inpaint_api_url: p.inpaintApiUrl || 'http://127.0.0.1:8188',
@@ -4037,6 +4049,9 @@ export const useEditorStore = create((set, get) => ({
       upscale_target_volume_mb: Math.min(
         100000,
         Math.max(0, Math.round(Number(p.upscaleTargetVolumeMb ?? 0)))
+      ),
+      auto_delete_title_cache_after_export: Boolean(
+        p.autoDeleteTitleCacheAfterExport ?? false
       ),
     };
   },

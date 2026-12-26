@@ -11,7 +11,7 @@ function formatBytes(bytes) {
 }
 
 export default function StorageAboutTab({ ctx }) {
-  const { apiBaseUrl, activeProjectId = '' } = ctx;
+  const { apiBaseUrl, activeProjectId = '', draftPipeline, setDraftPipeline } = ctx;
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(false);
   const [cleaning, setCleaning] = useState(false);
@@ -250,6 +250,34 @@ export default function StorageAboutTab({ ctx }) {
             </div>
           </div>
         )}
+      </SectionCard>
+
+      <SectionCard
+        title="Auto-Cleanup Policy"
+        subtitle="Control automatic scoped cache deletion after a verified export completes."
+      >
+        <label className="flex items-start gap-2.5 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            data-testid="toggle-auto-delete-title-cache"
+            checked={Boolean(draftPipeline?.autoDeleteTitleCacheAfterExport)}
+            onChange={(e) =>
+              setDraftPipeline((prev) => ({
+                ...prev,
+                autoDeleteTitleCacheAfterExport: e.target.checked,
+              }))
+            }
+            className="mt-0.5 accent-[var(--color-accent)] shrink-0"
+          />
+          <div className="min-w-0 space-y-0.5">
+            <div className="text-xs font-medium text-studio-text">
+              Auto-Delete Title Cache After Verified Export
+            </div>
+            <p className="text-[11px] text-studio-text-muted leading-snug">
+              Automatically deletes a comic&apos;s temporary cache immediately after export succeeds (and resets the Single TL canvas). Stops and preserves cache only if export fails.
+            </p>
+          </div>
+        </label>
       </SectionCard>
 
       <SectionCard

@@ -82,8 +82,8 @@ export function sanitizeWindowsFilename(name, fallback = 'export') {
   if (!clean || WINDOWS_RESERVED_NAME_RE.test(clean)) {
     clean = clean ? `_${clean}` : fallback;
   }
-  if (clean.length > 180) {
-    clean = clean.slice(0, 180).replace(/[\s.]+$/g, '') || fallback;
+  if (clean.length > 240) {
+    clean = clean.slice(0, 240).replace(/[\s.]+$/g, '') || fallback;
   }
   return clean;
 }
@@ -157,6 +157,119 @@ export function triggerBlobDownload(blob, filename) {
   link.click();
   document.body.removeChild(link);
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Extract unique backend cache image_id stems referenced by a set of pages
+ * (original, cleaned, inpainted, mask, upscaled, thumbnail URLs/IDs).
+ */
+export function collectPageCacheImageIds(pages) {
+  const ids = new Set();
+  if (!Array.isArray(pages)) return [];
+
+  const extractFromRef = (raw) => {
+    if (!raw || typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return;
+    const noQuery = trimmed.split('?')[0];
+    const cacheMatch = noQuery.match(/\/api\/cache\/(?:images|thumb)\/([^/\\]+)$/i);
+    if (cacheMatch) {
+      const leaf = cacheMatch[1];
+      const stem = leaf.replace(/\.[^.]+$/, '');
+      if (stem && /^[A-Za-z0-9_-]{1,128}$/.test(stem)) {
+        ids.add(stem);
+      }
+      return;
+    }
+    const projMatch = noQuery.match(/\/api\/projects_cache\/[^/\\]+\/([^/\\]+)$/i);
+    if (projMatch) {
+      const leaf = projMatch[1];
+      const stem = leaf.replace(/\.[^.]+$/, '');
+      if (stem && /^[A-Za-z0-9_-]{1,128}$/.test(stem)) {
+        ids.add(stem);
+      }
+      return;
+    }
+    if (/^[A-Za-z0-9_-]{1,128}(?:\.[A-Za-z0-9]+)?$/.test(noQuery)) {
+      const stem = noQuery.replace(/\.[^.]+$/, '');
+      if (stem && /^[A-Za-z0-9_-]{1,128}$/.test(stem)) {
+        ids.add(stem);
+      }
+    }
+  };
+
+  for (const p of pages) {
+    if (!p || typeof p !== 'object') continue;
+    extractFromRef(p.originalUrl);
+    extractFromRef(p.cleanedImage);
+    extractFromRef(p.inpaintedUrl);
+    extractFromRef(p.maskUrl);
+    extractFromRef(p.maskId);
+    extractFromRef(p.upscaledUrl);
+    extractFromRef(p.thumbnailUrl);
+    extractFromRef(p.imageId);
+  }
+  return Array.from(ids);
+}
+
+/**
+ * Safely revoke any frontend blob: object URLs attached to a list of pages.
+ */
+export function revokePageBlobUrls(pages) {
+  if (!Array.isArray(pages) || typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') {
+    return;
+  }
+  const fields = ['originalUrl', 'cleanedImage', 'inpaintedUrl', 'maskUrl', 'upscaledUrl', 'thumbnailUrl'];
+  for (const p of pages) {
+    if (!p || typeof p !== 'object') continue;
+    for (const f of fields) {
+      const val = p[f];
+      if (typeof val === 'string' && val.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(val);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Scoped per-title cache purge (`POST /api/cache/purge-project`).
+ * Deletes ONLY the specified project_id and image_ids after verified export.
+ */
+export async function purgeProjectCache(
+  {
+    projectId = '',
+    imageIds = [],
+    clearAutosave = false,
+    keepConversation = false,
+    exportSessionId = '',
+  } = {},
+  { apiBaseUrl = '' } = {}
+) {
+  const base = String(apiBaseUrl || '').replace(/\/+$/, '');
+  const resp = await fetch(`${base}/api/cache/purge-project`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      project_id: projectId || '',
+      image_ids: Array.isArray(imageIds) ? imageIds : [],
+      clear_autosave: Boolean(clearAutosave),
+      keep_conversation: Boolean(keepConversation),
+      export_session_id: exportSessionId || '',
+    }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data?.ok === false) {
+    throw new Error(data?.detail || `Scoped cache purge HTTP ${resp.status}`);
+  }
+  return {
+    ok: true,
+    deletedFiles: Number(data?.deleted_files ?? 0),
+    freedBytes: Number(data?.freed_bytes ?? 0),
+  };
 }
 
 export async function extractDataTransferFiles(dataTransfer) {

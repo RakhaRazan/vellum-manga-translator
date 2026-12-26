@@ -24,6 +24,10 @@ export async function applySeriesProfileToStore(profile, apiBaseUrl, { syncBacke
     source_lang: profile.source_lang || state.pipelineConfig.sourceLang || 'ja',
     target_lang: profile.target_lang || state.pipelineConfig.targetLang || 'id',
     detector_precision: profile.detector_precision || state.pipelineConfig.detectorPrecision || 'balanced',
+    neural_borderless_rescue:
+      profile.neural_borderless_rescue !== undefined
+        ? Boolean(profile.neural_borderless_rescue)
+        : Boolean(state.pipelineConfig.neuralBorderlessRescue ?? false),
   });
 
   if (syncBackend && apiBaseUrl) {
@@ -135,6 +139,7 @@ export default function SeriesProfilePicker({
           source_lang: cfg.sourceLang || 'ja',
           target_lang: cfg.targetLang || 'id',
           detector_precision: cfg.detectorPrecision || 'balanced',
+          neural_borderless_rescue: Boolean(cfg.neuralBorderlessRescue ?? false),
         }),
       });
       if (resp.ok) {

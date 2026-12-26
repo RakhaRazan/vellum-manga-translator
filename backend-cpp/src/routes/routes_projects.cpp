@@ -206,6 +206,252 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
         });
     });
 
+    // Scoped per-title cache purge (`POST /api/cache/purge-project`)
+    // Strictly deletes ONLY the targeted `image_ids` and `project_id` cache files;
+    // never touches unrelated cached images, user sources, models/, settings.json, fonts/, or series_profiles/.
+    server.Post("/api/cache/purge-project", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        const json body = json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object()) {
+            send_json(res, {{"ok", false}, {"detail", "Invalid JSON object for /api/cache/purge-project."}}, 400);
+            return;
+        }
+
+        auto is_strict_safe_id = [](const std::string& s) -> bool {
+            if (s.empty() || s.size() > 128) return false;
+            if (s.find("..") != std::string::npos ||
+                s.find('/') != std::string::npos ||
+                s.find('\\') != std::string::npos) {
+                return false;
+            }
+            for (unsigned char c : s) {
+                if (!std::isalnum(c) && c != '_' && c != '-') {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        std::string project_id;
+        if (body.contains("project_id") && !body["project_id"].is_null()) {
+            if (!body["project_id"].is_string()) {
+                send_json(res, {{"ok", false}, {"detail", "'project_id' must be a string."}}, 400);
+                return;
+            }
+            project_id = util::trim_ascii(body["project_id"].get<std::string>());
+            if (!project_id.empty() && !is_strict_safe_id(project_id)) {
+                send_json(res, {{"ok", false}, {"detail", "Invalid 'project_id' (path traversal or disallowed characters)."}}, 400);
+                return;
+            }
+        }
+
+        std::unordered_set<std::string> target_image_ids;
+        if (body.contains("image_ids") && !body["image_ids"].is_null()) {
+            if (!body["image_ids"].is_array()) {
+                send_json(res, {{"ok", false}, {"detail", "'image_ids' must be an array of strings."}}, 400);
+                return;
+            }
+            for (const auto& item : body["image_ids"]) {
+                if (!item.is_string()) continue;
+                std::string raw_id = util::trim_ascii(item.get<std::string>());
+                if (raw_id.empty()) continue;
+                if (raw_id.find("..") != std::string::npos ||
+                    raw_id.find('/') != std::string::npos ||
+                    raw_id.find('\\') != std::string::npos) {
+                    send_json(res, {{"ok", false}, {"detail", "Invalid 'image_id' (path traversal or disallowed characters)."}}, 400);
+                    return;
+                }
+                std::string stem = raw_id;
+                if (const size_t dot = stem.find('.'); dot != std::string::npos) {
+                    const std::string ext_part = util::to_lower_ascii(stem.substr(dot + 1));
+                    if (ext_part.empty() || ext_part.find('.') != std::string::npos ||
+                        !is_strict_safe_id(ext_part)) {
+                        send_json(res, {{"ok", false}, {"detail", "Invalid 'image_id' extension."}}, 400);
+                        return;
+                    }
+                    stem.resize(dot);
+                }
+                if (!is_strict_safe_id(stem)) {
+                    send_json(res, {{"ok", false}, {"detail", "Invalid 'image_id' (disallowed characters)."}}, 400);
+                    return;
+                }
+                target_image_ids.insert(stem);
+            }
+        }
+
+        std::string export_session_id;
+        if (body.contains("export_session_id") && !body["export_session_id"].is_null()) {
+            if (!body["export_session_id"].is_string()) {
+                send_json(res, {{"ok", false}, {"detail", "'export_session_id' must be a string."}}, 400);
+                return;
+            }
+            export_session_id = util::trim_ascii(body["export_session_id"].get<std::string>());
+            if (!export_session_id.empty() && !is_strict_safe_id(export_session_id)) {
+                send_json(res, {{"ok", false}, {"detail", "Invalid 'export_session_id' (path traversal or disallowed characters)."}}, 400);
+                return;
+            }
+        }
+
+        const bool clear_autosave = body.value("clear_autosave", false);
+        const bool keep_conversation = body.value("keep_conversation", false);
+
+        // 1. Drain pending async PNG writes so background writes cannot recreate deleted files
+        ctx.flush_async_png_writer(10000);
+
+        // 2. Evict targeted IDs from in-memory RGB LRU cache
+        ctx.evict_cached_rgb_by_ids(target_image_ids);
+
+        int deleted_files = 0;
+        uint64_t freed_bytes = 0;
+
+        auto delete_file = [&](const fs::path& p) {
+            std::error_code ec;
+            if (!fs::is_regular_file(p, ec) || ec) return;
+            const uint64_t sz = static_cast<uint64_t>(fs::file_size(p, ec));
+            const uint64_t safe_sz = ec ? 0ULL : sz;
+            ec.clear();
+            if (fs::remove(p, ec) && !ec) {
+                ++deleted_files;
+                freed_bytes += safe_sz;
+            }
+        };
+
+        // 3. Delete matching cached image variants in `./cache/images/` and thumbnails in `./cache/thumbs/`
+        if (!target_image_ids.empty()) {
+            const fs::path img_cache_dir = get_image_cache_dir();
+            std::error_code dir_ec;
+            if (fs::is_directory(img_cache_dir, dir_ec) && !dir_ec) {
+                std::vector<fs::path> to_remove;
+                for (const auto& entry : fs::directory_iterator(
+                         img_cache_dir, fs::directory_options::skip_permission_denied, dir_ec)) {
+                    if (dir_ec) break;
+                    std::error_code f_ec;
+                    if (!entry.is_regular_file(f_ec) || f_ec) continue;
+                    const std::string fname = util::path_to_utf8(entry.path().filename());
+                    if (fname == ".gitkeep") continue;
+                    std::string fstem = fname;
+                    if (const size_t dot = fstem.find('.'); dot != std::string::npos) {
+                        fstem.resize(dot);
+                    }
+                    if (target_image_ids.find(fstem) != target_image_ids.end()) {
+                        to_remove.push_back(entry.path());
+                    }
+                }
+                for (const auto& p : to_remove) {
+                    delete_file(p);
+                }
+            }
+
+            const fs::path thumb_dir = get_thumb_cache_dir();
+            std::error_code t_ec;
+            if (fs::is_directory(thumb_dir, t_ec) && !t_ec) {
+                std::vector<fs::path> thumbs_to_remove;
+                for (const auto& entry : fs::directory_iterator(
+                         thumb_dir, fs::directory_options::skip_permission_denied, t_ec)) {
+                    if (t_ec) break;
+                    std::error_code f_ec;
+                    if (!entry.is_regular_file(f_ec) || f_ec) continue;
+                    const std::string fname = util::path_to_utf8(entry.path().filename());
+                    if (fname == ".gitkeep") continue;
+                    // Thumbnails are named `<stem>_<width>.jpg`
+                    const size_t us = fname.rfind('_');
+                    if (us != std::string::npos) {
+                        const std::string tstem = fname.substr(0, us);
+                        if (target_image_ids.find(tstem) != target_image_ids.end()) {
+                            thumbs_to_remove.push_back(entry.path());
+                        }
+                    }
+                }
+                for (const auto& p : thumbs_to_remove) {
+                    delete_file(p);
+                }
+            }
+        }
+
+        // 4. Delete scoped `./projects_cache/<project_id>` (preserving `conversation.json` if requested)
+        if (!project_id.empty()) {
+            const fs::path proj_dir = get_projects_cache_dir() / util::utf8_to_wide(project_id);
+            std::error_code p_ec;
+            if (fs::is_directory(proj_dir, p_ec) && !p_ec) {
+                std::vector<fs::path> files_to_del;
+                std::vector<fs::path> subdirs;
+                for (const auto& entry : fs::recursive_directory_iterator(
+                         proj_dir, fs::directory_options::skip_permission_denied, p_ec)) {
+                    if (p_ec) break;
+                    std::error_code f_ec;
+                    if (entry.is_directory(f_ec) && !f_ec) {
+                        subdirs.push_back(entry.path());
+                        continue;
+                    }
+                    if (!entry.is_regular_file(f_ec) || f_ec) continue;
+                    const std::string fname = util::to_lower_ascii(util::path_to_utf8(entry.path().filename()));
+                    if (keep_conversation && fname == "conversation.json") {
+                        continue;
+                    }
+                    files_to_del.push_back(entry.path());
+                }
+                for (const auto& p : files_to_del) {
+                    delete_file(p);
+                }
+                std::sort(subdirs.begin(), subdirs.end(), [](const fs::path& a, const fs::path& b) {
+                    return a.native().size() > b.native().size();
+                });
+                for (const auto& sd : subdirs) {
+                    std::error_code rm_ec;
+                    if (fs::is_empty(sd, rm_ec) && !rm_ec) {
+                        fs::remove(sd, rm_ec);
+                    }
+                }
+                std::error_code rm_ec;
+                if (fs::is_empty(proj_dir, rm_ec) && !rm_ec) {
+                    fs::remove(proj_dir, rm_ec);
+                }
+            }
+            if (!keep_conversation) {
+                pipeline::ComicTranslator::clear_project_conversation(project_id);
+            }
+        }
+
+        // 5. Clear default autosave file on disk if requested
+        if (clear_autosave) {
+            delete_file(get_projects_cache_dir() / L"autosave.vellum.json");
+            if (!project_id.empty()) {
+                delete_file(get_projects_cache_dir() / util::utf8_to_wide(project_id) / L"autosave.json");
+            }
+        }
+
+        // 6. Clean matching completed export session dir (`./cache/exports/<export_session_id>/`) if provided
+        if (!export_session_id.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(ctx.export_sessions_mutex);
+                ctx.completed_exports.erase(export_session_id);
+            }
+            const fs::path exp_dir = get_export_sessions_dir() / util::utf8_to_wide(export_session_id);
+            std::error_code e_ec;
+            if (fs::is_directory(exp_dir, e_ec) && !e_ec) {
+                std::vector<fs::path> exp_files;
+                for (const auto& entry : fs::recursive_directory_iterator(
+                         exp_dir, fs::directory_options::skip_permission_denied, e_ec)) {
+                    if (e_ec) break;
+                    std::error_code f_ec;
+                    if (entry.is_regular_file(f_ec) && !f_ec) {
+                        exp_files.push_back(entry.path());
+                    }
+                }
+                for (const auto& p : exp_files) {
+                    delete_file(p);
+                }
+                std::error_code rm_ec;
+                fs::remove_all(exp_dir, rm_ec);
+            }
+        }
+
+        send_json(res, {
+            {"ok", true},
+            {"deleted_files", deleted_files},
+            {"freed_bytes", freed_bytes},
+        });
+    });
+
     // Disk-backed crash-recovery & per-project autosave
     // - Default (no project_id): `./projects_cache/autosave.vellum.json`
     // - Isolated (`project_id` set): `./projects_cache/<sanitized_project_id>/autosave.json`
@@ -514,6 +760,7 @@ void register_projects_routes(httplib::Server& server, AppContext& ctx) {
                     body.value("target_lang", std::string("id")))},
                 {"detector_precision", SettingsManager::normalize_detector_precision(
                     body.value("detector_precision", std::string("balanced")))},
+                {"neural_borderless_rescue", body.value("neural_borderless_rescue", false)},
                 {"updated_at", iso8601_utc_now()},
             };
 

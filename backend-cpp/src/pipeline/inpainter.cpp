@@ -1798,6 +1798,29 @@ InpaintResult LamaInpainter::inpaint_rgb(
             }
             if (!has_fg) continue;
 
+            // Force BorderlessDialogue (white-halo floating text) directly to Tier 3 Neural Inpainting
+            // so CPU Tier 1/2 never samples the white text outline and paints solid white blobs.
+            bool force_tier3 = false;
+            for (const auto& fb : options.force_tier3_bboxes) {
+                const int ix1 = std::max(box[0], fb[0]);
+                const int iy1 = std::max(box[1], fb[1]);
+                const int ix2 = std::min(box[2], fb[2]);
+                const int iy2 = std::min(box[3], fb[3]);
+                if (ix2 > ix1 && iy2 > iy1) {
+                    const double inter = static_cast<double>(ix2 - ix1) * static_cast<double>(iy2 - iy1);
+                    const double a1 = static_cast<double>(std::max(1, box[2] - box[0])) * static_cast<double>(std::max(1, box[3] - box[1]));
+                    const double a2 = static_cast<double>(std::max(1, fb[2] - fb[0])) * static_cast<double>(std::max(1, fb[3] - fb[1]));
+                    if (inter / std::min(a1, a2) >= 0.25) {
+                        force_tier3 = true;
+                        break;
+                    }
+                }
+            }
+            if (force_tier3) {
+                neural_boxes.push_back(box);
+                continue;
+            }
+
             // Local padded window for ring sampling + bubble wall erosion
             const int pad = kRingPx + kBubbleCorePx + 4;
             const int lx0 = clampi(bx1 - pad, 0, width);

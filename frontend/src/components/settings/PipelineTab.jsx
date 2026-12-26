@@ -53,6 +53,7 @@ export default function PipelineTab({ ctx }) {
     ocrModelOptions,
     inpaintingModelOptions,
     selectedDetectionModelInfo,
+    ctdModelInfo,
     selectedOcrModelInfo,
     selectedInpaintingModelInfo,
   } = ctx;
@@ -416,6 +417,59 @@ export default function PipelineTab({ ctx }) {
                               <p className="text-[11px] leading-snug text-studio-muted/80">
                                 Tip: Keep at 50% for most series. Raise to 75% for action manga with black or sunburst balloons, or set to 0% for faster clean webtoons.
                               </p>
+                            </div>
+                          );
+                        })()}
+
+                        {/* Opt-In Neural Borderless Rescue (Default OFF) */}
+                        {(() => {
+                          const ctdMissing = Boolean(
+                            !isLoadingPipelineModels &&
+                              ctdModelInfo &&
+                              (ctdModelInfo.installed === false ||
+                                ctdModelInfo.readyForInference === false)
+                          );
+                          const isRescueEnabled = Boolean(
+                            draftPipeline.neuralBorderlessRescue
+                          );
+                          return (
+                            <div
+                              className="mt-2 pt-2.5 border-t border-studio-border/60 flex items-start justify-between gap-3"
+                              data-testid="pipeline-neural-borderless-rescue-row"
+                            >
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <label
+                                    htmlFor="pipeline-neural-borderless-rescue-toggle"
+                                    className="text-xs font-medium text-studio-text cursor-pointer"
+                                  >
+                                    Neural Borderless Rescue (Floating Text)
+                                  </label>
+                                  {ctdMissing && (
+                                    <span
+                                      data-testid="ctd-model-missing-badge"
+                                      title="Expected ./models/comic-text-detector/comictextdetector.pt.onnx"
+                                      className="inline-flex items-center px-1.5 py-0.5 rounded border border-studio-warning/40 bg-studio-warning/10 text-studio-warning text-[10px] font-medium"
+                                    >
+                                      CTD model not installed
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[11px] leading-snug text-studio-muted">
+                                  Runs ComicTextDetector outside YOLO bubbles to catch borderless/floating dialogue, verified by OCR before inpainting. Keep OFF for fastest, 100% pure YOLO detection.
+                                </p>
+                              </div>
+                              <ToggleSwitch
+                                id="pipeline-neural-borderless-rescue-toggle"
+                                label="Neural Borderless Rescue (Floating Text)"
+                                checked={isRescueEnabled}
+                                onChange={(val) =>
+                                  setDraftPipeline((prev) => ({
+                                    ...prev,
+                                    neuralBorderlessRescue: Boolean(val),
+                                  }))
+                                }
+                              />
                             </div>
                           );
                         })()}

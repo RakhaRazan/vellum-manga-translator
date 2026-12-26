@@ -769,7 +769,12 @@ export function useSettingsController({ isOpen, onClose, onSaved, onApplyTypeset
   ]);
 
   const handleResetActiveTab = useCallback(() => {
-    if (activeTab === 'appearance') {
+    if (activeTab === 'storage') {
+      setDraftPipeline((prev) => ({
+        ...prev,
+        autoDeleteTitleCacheAfterExport: false,
+      }));
+    } else if (activeTab === 'appearance') {
       setTheme('dark');
       setAccentColor('amber');
       setUiDensity('compact');
@@ -786,6 +791,7 @@ export function useSettingsController({ isOpen, onClose, onSaved, onApplyTypeset
         enableAdaptiveTiling: true,
         sfxSuppressIou: 0.60,
         extremeBalloonSensitivity: 50,
+        neuralBorderlessRescue: false,
         ocrModel: 'auto',
         inpaintingModel: 'lama-manga',
         inpaintApiUrl: 'http://127.0.0.1:8188',
@@ -945,6 +951,11 @@ export function useSettingsController({ isOpen, onClose, onSaved, onApplyTypeset
           m.id === (draftPipeline.detectionModel || 'vellum-det-yolo11m-seg-1024-fp16')
       ) || detectionModelOptions[0],
     [detectionModelOptions, draftPipeline.detectionModel]
+  );
+  const ctdModelInfo = useMemo(
+    () =>
+      detectionModelOptions.find((m) => m.id === 'comic-text-detector') || null,
+    [detectionModelOptions]
   );
   const selectedOcrModelInfo = useMemo(
     () =>
@@ -1195,6 +1206,7 @@ export function useSettingsController({ isOpen, onClose, onSaved, onApplyTypeset
     ocrModelOptions,
     inpaintingModelOptions,
     selectedDetectionModelInfo,
+    ctdModelInfo,
     selectedOcrModelInfo,
     selectedInpaintingModelInfo,
     hasNotInstalledModels,
